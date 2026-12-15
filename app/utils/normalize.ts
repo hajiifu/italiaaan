@@ -7,6 +7,11 @@
  *   - { "scene": "Al bar", "lines": [{ "text": "...", "translation": "..." }] }
  *   - { "scenes": [{ "scene": "...", "dialogue": [...] }] }
  *   - ["Ciao!", "Come stai?"]
+ *
+ * ト書き（kind: 'direction'）とみなすもの:
+ *   - type / kind / speaker などが "direction" "narration" "ト書き" "didascalia" など
+ *   - "direction" "stage_direction" "didascalia" などのキーに文が入っている
+ *   - 話者がなく、文全体が（ ）や [ ] で囲まれている
  * キー名が違う場合は下の *_KEYS に足せば拾える。
  */
 
@@ -14,6 +19,8 @@ export interface Line {
   id: string
   sourceId: string
   scene: string | null
+  /** dialogue = セリフ / direction = ト書き */
+  kind: 'dialogue' | 'direction'
   text: string
   translation?: string
   speaker?: string
@@ -25,6 +32,11 @@ const TEXT_KEYS = ['italian', 'it', 'text', 'sentence', 'phrase', 'utterance', '
 const TRANS_KEYS = ['japanese', 'ja', 'jp', 'translation', 'translated', 'meaning', 'target']
 const SPEAKER_KEYS = ['speaker', 'role', 'character', 'who', 'person']
 const NOTE_KEYS = ['note', 'notes', 'explanation', 'comment', 'hint', 'grammar']
+const DIRECTION_TEXT_KEYS = ['direction', 'stage_direction', 'stageDirection', 'didascalia', 'narration', 'action', 'togaki']
+const KIND_KEYS = ['type', 'kind', 'category']
+const DIRECTION_WORDS = new Set(['direction', 'directions', 'stage', 'stage_direction', 'stagedirection', 'stage direction', 'narration', 'narrator', 'description', 'action', 'didascalia', 'narratore', 'narratrice', 'ト書き', 'とがき', 'ナレーション', 'ナレーター', '地の文'])
+const isDirectionWord = (s?: string) => !!s && DIRECTION_WORDS.has(s.trim().toLowerCase())
+const isBracketed = (s: string) => /^\s*[(（\[［【].*[)）\]］】]\s*$/s.test(s)
 const LANG_KEYS = ['lang', 'language', 'locale']
 const SCENE_KEYS = ['scene', 'sceneName', 'scene_name', 'sceneTitle', 'scene_title']
 const SCENE_TITLE_KEYS = [...SCENE_KEYS, 'title', 'name']
@@ -57,7 +69,8 @@ export function normalize(input: unknown, sourceId: string): Line[] {
 
   const walk = (node: unknown, scene: string | null) => {
     if (typeof node === 'string') {
-      if (node.trim()) push({ scene, text: node.trim() })
+      const t = node.trim()
+      if (t) push({ scene, kind: isBracketed(t) ? 'direction' : 'dialogue', text: t })
       return
     }
     if (Array.isArray(node)) {
@@ -72,7 +85,8 @@ export function normalize(input: unknown, sourceId: string): Line[] {
       return
     }
 
-    const text = pickString(node, TEXT_KEYS)
+    const directionText = pickString(node, DIRECTION_TEXT_KEYS)
+    const text = pickString(node, TEXT_KEYS) ?? directionText
     const listKey = LIST_KEYS.find(k => Array.isArray(node[k]))
 
     // 子に行リストを持つ → シーン（またはコンテナ）
@@ -83,11 +97,18 @@ export function normalize(input: unknown, sourceId: string): Line[] {
     }
 
     if (text) {
+      let speaker = pickString(node, SPEAKER_KEYS)
+      const direction = isDirectionWord(pickString(node, KIND_KEYS))
+        || isDirectionWord(speaker)
+        || (text === directionText && !pickString(node, TEXT_KEYS))
+        || (!speaker && isBracketed(text))
+      if (direction && isDirectionWord(speaker)) speaker = undefined
       push({
         scene: sceneOf(node) ?? scene,
+        kind: direction ? 'direction' : 'dialogue',
         text,
         translation: pickString(node, TRANS_KEYS),
-        speaker: pickString(node, SPEAKER_KEYS),
+        speaker,
         lang: pickString(node, LANG_KEYS),
         note: pickString(node, NOTE_KEYS),
       })

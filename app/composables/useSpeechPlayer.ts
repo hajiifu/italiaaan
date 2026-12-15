@@ -9,9 +9,24 @@ export interface PlayerSettings {
   range: PlayRange
   loop: boolean
   voiceURI: string
+  /** ト書きと話者名を読む声（固定） */
+  narratorVoiceURI: string
+  /** セリフの前に話者名を読む */
+  readSpeaker: boolean
   readTranslation: boolean
   defaultLang: string
 }
+
+export const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
+
+/** 一番近い選択肢に丸める（以前のスライダーで保存された値など） */
+export function snapRate(r: number) {
+  return RATES.reduce((a, b) => (Math.abs(b - r) < Math.abs(a - r) ? b : a))
+}
+
+const hasJapanese = (s: string) => /[\u3040-\u30ff\u3400-\u9fff]/.test(s)
+
+type Role = 'dialogue' | 'narrator' | 'translation'
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
@@ -29,9 +44,11 @@ export function useVoices() {
 }
 
 /** 言語に合う声のうち、なるべく品質の良さそうなものを選ぶ */
-export function pickVoice(voices: SpeechSynthesisVoice[], lang: string, preferredURI?: string) {
+export function pickVoice(voices: SpeechSynthesisVoice[], lang: string, preferredURI?: string, avoid?: SpeechSynthesisVoice) {
   const base = lang.slice(0, 2).toLowerCase()
-  const cands = voices.filter(v => v.lang.toLowerCase().replace('_', '-').startsWith(base))
+  let cands = voices.filter(v => v.lang.toLowerCase().replace('_', '-').startsWith(base))
+  // 別の声があるならそちらを選ぶ（ト書きをセリフと聞き分けられるように）
+  if (avoid && cands.length > 1) cands = cands.filter(v => v.voiceURI !== avoid.voiceURI)
   if (preferredURI) {
     const hit = cands.find(v => v.voiceURI === preferredURI)
     if (hit) return hit
@@ -52,8 +69,8 @@ export function useSpeechPlayer(opts: {
   const { lines, settings, voices } = opts
   const playing = ref(false)
   const index = ref(0)
-  /** いま読んでいるのが本文か訳か */
-  const speakingPart = ref<'text' | 'translation' | null>(null)
+  /** いま読んでいる部分 */
+  const speakingPart = ref<'speaker' | 'text' | 'translation' | null>(null)
 
   let runId = 0
   // Chrome は参照が切れた utterance の onend を落とすことがあるので保持しておく
@@ -61,14 +78,27 @@ export function useSpeechPlayer(opts: {
 
   const current = computed(() => lines.value[index.value])
 
-  function speak(text: string, lang: string, id: number): Promise<void> {
+  function voiceFor(role: Role, lang: string) {
+    const s = settings.value
+    if (role === 'translation') return pickVoice(voices.value, lang)
+    const dialogueVoice = pickVoice(voices.value, lang, s.voiceURI)
+    if (role === 'dialogue') return dialogueVoice
+    return pickVoice(voices.value, lang, s.narratorVoiceURI, dialogueVoice)
+  }
+
+  function speak(text: string, lang: string, role: Role, id: number): Promise<void> {
     return new Promise((resolve) => {
       if (id !== runId) return resolve()
       const u = new SpeechSynthesisUtterance(text)
       u.lang = lang
       u.rate = settings.value.rate
-      const voice = pickVoice(voices.value, lang, lang.startsWith(settings.value.defaultLang.slice(0, 2)) ? settings.value.voiceURI : undefined)
-      if (voice) u.voice = voice
+      const voice = voiceFor(role, lang)
+      try {
+        if (voice) u.voice = voice
+      }
+      catch {
+        // 声が使えなくても lang 指定で読ませる
+      }
       let done = false
       const finish = () => {
         if (done) return
@@ -114,16 +144,25 @@ export function useSpeechPlayer(opts: {
       if (!line) break
       opts.onLineStart?.(line)
       const lang = line.lang || settings.value.defaultLang
+      // ト書き・話者名は日本語で書かれていることもあるので、そのときは日本語で読む
+      const narrLang = (t: string) => (hasJapanese(t) ? 'ja-JP' : lang)
+      if (line.kind === 'dialogue' && line.speaker && settings.value.readSpeaker) {
+        speakingPart.value = 'speaker'
+        await speak(line.speaker, narrLang(line.speaker), 'narrator', id)
+        if (id !== runId) return
+        await sleep(250)
+      }
       for (let r = 0; r < settings.value.repeat && id === runId; r++) {
         if (r > 0) await sleep(settings.value.pauseMs)
         speakingPart.value = 'text'
-        await speak(line.text, lang, id)
+        if (line.kind === 'direction') await speak(line.text, narrLang(line.text), 'narrator', id)
+        else await speak(line.text, lang, 'dialogue', id)
       }
       if (id !== runId) return
       if (settings.value.readTranslation && line.translation) {
         await sleep(Math.min(settings.value.pauseMs, 600))
         speakingPart.value = 'translation'
-        await speak(line.translation, 'ja-JP', id)
+        await speak(line.translation, 'ja-JP', 'translation', id)
       }
       speakingPart.value = null
       if (id !== runId) return

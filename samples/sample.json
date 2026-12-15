@@ -1,6 +1,32 @@
 [
-  { "scene": "Al bar", "speaker": "Cliente", "italian": "Buongiorno! Un caffè, per favore.", "japanese": "おはようございます！コーヒーを1杯ください。" },
-  { "scene": "Al bar", "speaker": "Barista", "italian": "Ecco a lei. Altro?", "japanese": "どうぞ。他には？" },
-  { "scene": "In albergo", "speaker": "Ospite", "italian": "Ho una prenotazione a nome Tanaka.", "japanese": "田中の名前で予約しています。" },
-  { "scene": "Al bar", "speaker": "Cliente", "italian": "No, grazie. Quanto costa?", "japanese": "いいえ、結構です。いくらですか？" }
+  {
+    "scene": "Al bar",
+    "type": "direction",
+    "italian": "Un cliente entra nel bar.",
+    "japanese": "客がバールに入ってくる。"
+  },
+  {
+    "scene": "Al bar",
+    "speaker": "Cliente",
+    "italian": "Buongiorno! Un caffè, per favore.",
+    "japanese": "おはようございます！コーヒーを1杯ください。"
+  },
+  {
+    "scene": "Al bar",
+    "speaker": "Barista",
+    "italian": "Ecco a lei. Altro?",
+    "japanese": "どうぞ。他には？"
+  },
+  {
+    "scene": "In albergo",
+    "speaker": "Ospite",
+    "italian": "Ho una prenotazione a nome Tanaka.",
+    "japanese": "田中の名前で予約しています。"
+  },
+  {
+    "scene": "Al bar",
+    "speaker": "Cliente",
+    "italian": "No, grazie. Quanto costa?",
+    "japanese": "いいえ、結構です。いくらですか？"
+  }
 ]

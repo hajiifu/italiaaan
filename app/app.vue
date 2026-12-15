@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Line } from '~/utils/normalize'
+import { RATES, snapRate } from '~/composables/useSpeechPlayer'
 import type { PlayerSettings, PlayRange } from '~/composables/useSpeechPlayer'
 
 interface Source {
@@ -11,12 +12,14 @@ interface Source {
 
 const sources = usePersisted<Source[]>('italiaaan:sources', [])
 const settings = usePersisted<PlayerSettings>('italiaaan:settings', {
-  rate: 0.9,
+  rate: 1,
   pauseMs: 1200,
   repeat: 1,
   range: 'scene',
   loop: true,
   voiceURI: '',
+  narratorVoiceURI: '',
+  readSpeaker: false,
   readTranslation: false,
   defaultLang: 'it-IT',
 })
@@ -118,6 +121,14 @@ function clearAll() {
 
 // ---- 再生 ----
 const voices = useVoices()
+settings.value.rate = snapRate(settings.value.rate)
+function cycleRate() {
+  const i = RATES.indexOf(settings.value.rate as typeof RATES[number])
+  settings.value.rate = RATES[(i + 1) % RATES.length]!
+}
+const rateLabel = (r: number) => `${r}×`
+// ト書き・話者名の声はイタリア語か日本語の声から選ぶ
+const narratorVoices = computed(() => voices.value.filter(v => /^(it|ja)/i.test(v.lang)))
 const langVoices = computed(() => {
   const base = settings.value.defaultLang.slice(0, 2)
   return voices.value.filter(v => v.lang.toLowerCase().startsWith(base))
@@ -284,10 +295,13 @@ const speakingPart = player.speakingPart
           <span class="pos">{{ index + 1 }} / {{ lines.length }}</span>
         </div>
         <template v-if="current">
-          <p v-if="current.speaker" class="speaker">
+          <p v-if="current.kind === 'direction'" class="speaker">
+            ト書き
+          </p>
+          <p v-else-if="current.speaker" class="speaker" :class="{ speaking: speakingPart === 'speaker' }">
             {{ current.speaker }}
           </p>
-          <p class="text" :class="{ speaking: speakingPart === 'text' }" lang="it">
+          <p class="text" :class="{ speaking: speakingPart === 'text', direction: current.kind === 'direction' }" lang="it">
             {{ current.text }}
           </p>
           <p
@@ -319,7 +333,7 @@ const speakingPart = player.speakingPart
               v-for="(l, i) in g.lines"
               :key="l.id"
               :ref="setLineEl(l.id)"
-              :class="{ current: g.start + i === index }"
+              :class="{ current: g.start + i === index, direction: l.kind === 'direction' }"
               @click="play(g.start + i)"
             >
               <span v-if="l.speaker" class="li-speaker">{{ l.speaker }}</span>
@@ -333,10 +347,22 @@ const speakingPart = player.speakingPart
 
     <footer v-if="lines.length" class="controls">
       <div v-if="showSettings" class="settings">
-        <label>
-          <span>速さ <b>{{ settings.rate.toFixed(2) }}×</b></span>
-          <input v-model.number="settings.rate" type="range" min="0.5" max="1.5" step="0.05">
-        </label>
+        <div class="field">
+          <span>速さ</span>
+          <div class="seg" role="radiogroup" aria-label="読み上げの速さ">
+            <button
+              v-for="r in RATES"
+              :key="r"
+              type="button"
+              role="radio"
+              :aria-checked="settings.rate === r"
+              :class="{ on: settings.rate === r }"
+              @click.prevent="settings.rate = r"
+            >
+              {{ r }}
+            </button>
+          </div>
+        </div>
         <label>
           <span>文の間 <b>{{ (settings.pauseMs / 1000).toFixed(1) }}秒</b></span>
           <input v-model.number="settings.pauseMs" type="range" min="0" max="5000" step="100">
@@ -346,7 +372,7 @@ const speakingPart = player.speakingPart
           <input v-model.number="settings.repeat" type="range" min="1" max="5" step="1">
         </label>
         <label>
-          <span>声</span>
+          <span>セリフの声</span>
           <select v-model="settings.voiceURI">
             <option value="">自動</option>
             <option v-for="v in langVoices" :key="v.voiceURI" :value="v.voiceURI">
@@ -354,6 +380,16 @@ const speakingPart = player.speakingPart
             </option>
           </select>
         </label>
+        <label>
+          <span>ト書き・話者名の声</span>
+          <select v-model="settings.narratorVoiceURI">
+            <option value="">自動（セリフと別の声）</option>
+            <option v-for="v in narratorVoices" :key="v.voiceURI" :value="v.voiceURI">
+              {{ v.name }} ({{ v.lang }})
+            </option>
+          </select>
+        </label>
+        <label class="check"><input v-model="settings.readSpeaker" type="checkbox"> セリフの前に話者名を読み上げる</label>
         <label class="check"><input v-model="settings.readTranslation" type="checkbox"> 訳も読み上げる</label>
         <label class="check"><input v-model="ui.showTranslation" type="checkbox"> 訳を表示</label>
         <label>
@@ -380,6 +416,9 @@ const speakingPart = player.speakingPart
         </div>
         <button class="toggle" :class="{ on: settings.loop }" :aria-pressed="settings.loop" title="ループ" @click="settings.loop = !settings.loop">
           🔁 <span>ループ</span>
+        </button>
+        <button class="toggle on rate" title="読み上げの速さ（タップで切り替え）" @click="cycleRate">
+          {{ rateLabel(settings.rate) }}
         </button>
 
         <div class="transport">
@@ -491,6 +530,10 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .scene li.current { background: var(--green-soft); box-shadow: inset 3px 0 0 var(--green); }
 .li-speaker { font-size: .75rem; color: var(--muted); }
 .li-text { overflow-wrap: anywhere; }
+.scene li.direction .li-text, .text.direction { font-style: italic; color: var(--muted); }
+.text.direction { font-weight: 500; font-size: clamp(1.1rem, 3.6vw, 1.5rem); }
+.toggle.rate { min-width: 52px; font-variant-numeric: tabular-nums; }
+.settings .seg { width: fit-content; }
 .li-trans { font-size: .85rem; color: var(--muted); }
 
 .controls { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(12px); border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
@@ -504,8 +547,8 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .seg button.on { background: var(--green); color: #fff; }
 .toggle { border: 1px solid var(--line); background: transparent; border-radius: 10px; padding: 7px 10px; cursor: pointer; font-size: .85rem; white-space: nowrap; opacity: .55; }
 .toggle.on { opacity: 1; border-color: var(--green); color: var(--green); }
-.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 20px; padding: 6px 0 12px; font-size: .88rem; }
-.settings label { display: grid; gap: 4px; }
+.settings { max-height: 60dvh; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 20px; padding: 6px 0 12px; font-size: .88rem; }
+.settings label, .settings .field { display: grid; gap: 4px; }
 .settings label.check { display: flex; align-items: center; gap: 8px; }
 .settings select { border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: var(--bg); }
 .settings input[type="range"] { accent-color: var(--green); width: 100%; }
