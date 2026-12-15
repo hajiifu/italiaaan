@@ -55,7 +55,8 @@ export const voicesForLang = (voices: SpeechSynthesisVoice[], lang: string) => {
 
 /**
  * macOS / iOS の Eloquence 系の声（Eddy, Flo, Grandma, Grandpa, Reed, Rocko, Sandy, Shelley）。
- * 古い合成方式で、読みが遅く ―― や …… で間を取らないので、他に声があれば使わない。
+ * 日本語の解析が弱く、文脈によって語を読み飛ばす（例:「…信じるのがいいのかなあ、って。」の「かなあ」）。
+ * 他に日本語の声があれば使わない。
  */
 const isEloquence = (v: SpeechSynthesisVoice) =>
   /eloquence/i.test(v.voiceURI) || /^(Eddy|Flo|Grandma|Grandpa|Reed|Rocko|Sandy|Shelley)\b/.test(v.name)
@@ -82,9 +83,12 @@ export interface Cast {
 /**
  * 声の割り振り。一番良い声をト書きに固定し、残りの声が登場人物の数以上あれば
  * 1人1声で割り振る。足りなければ登場人物は全員同じ声（できればト書きとは別の声）にする。
+ * Eloquence 系の声は読み飛ばしがあるので数に入れない（それしかないときだけ使う）。
  */
 export function castVoices(voices: SpeechSynthesisVoice[], speakers: string[]): Cast {
-  const ranked = rankVoices(voicesForLang(voices, LANG))
+  const all = rankVoices(voicesForLang(voices, LANG))
+  const usable = all.filter(v => !isEloquence(v))
+  const ranked = usable.length ? usable : all
   const narrator = ranked[0]
   const rest = ranked.slice(1)
   const distributed = speakers.length > 0 && rest.length >= speakers.length
