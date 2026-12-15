@@ -1,0 +1,497 @@
+<script setup lang="ts">
+import type { Line } from '~/utils/normalize'
+import type { PlayerSettings, PlayRange } from '~/composables/useSpeechPlayer'
+
+interface Source {
+  id: string
+  name: string
+  addedAt: number
+  data: unknown[]
+}
+
+const sources = usePersisted<Source[]>('italian:sources', [])
+const settings = usePersisted<PlayerSettings>('italian:settings', {
+  rate: 0.9,
+  pauseMs: 1200,
+  repeat: 1,
+  range: 'scene',
+  loop: true,
+  voiceURI: '',
+  readTranslation: false,
+  defaultLang: 'it-IT',
+})
+const ui = usePersisted('italian:ui', {
+  showTranslation: true,
+  wakeLock: true,
+  background: true,
+})
+
+// ---- データ: 全 JSON を1つの配列にして scene でまとめる ----
+const NO_SCENE = '（シーンなし）'
+
+const groups = computed(() => {
+  const map = new Map<string, Line[]>()
+  for (const src of sources.value) {
+    for (const line of normalize(src.data, src.id)) {
+      const key = line.scene ?? NO_SCENE
+      if (!map.has(key)) map.set(key, [])
+      map.get(key)!.push(line)
+    }
+  }
+  let start = 0
+  return [...map.entries()].map(([name, lines]) => {
+    const g = { name, lines, start }
+    start += lines.length
+    return g
+  })
+})
+const lines = computed(() => groups.value.flatMap(g => g.lines))
+const lineCountBySource = computed(() => {
+  const m: Record<string, number> = {}
+  for (const l of lines.value) m[l.sourceId] = (m[l.sourceId] ?? 0) + 1
+  return m
+})
+
+// ---- 入力 ----
+const showInput = ref(false)
+const pasteText = ref('')
+const inputError = ref('')
+const dragging = ref(false)
+
+function addSource(name: string, text: string) {
+  const data = parseManyJson(text)
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+  if (!normalize(data, id).length) throw new Error(`${name}: 読み上げるテキストが見つかりませんでした`)
+  sources.value.push({ id, name, addedAt: Date.now(), data })
+}
+
+function addPasted() {
+  inputError.value = ''
+  try {
+    addSource(`貼り付け ${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`, pasteText.value)
+    pasteText.value = ''
+    showInput.value = false
+  }
+  catch (e) {
+    inputError.value = (e as Error).message
+  }
+}
+
+async function addFiles(files: FileList | File[] | null | undefined) {
+  if (!files) return
+  inputError.value = ''
+  const errors: string[] = []
+  for (const f of Array.from(files)) {
+    try {
+      addSource(f.name, await f.text())
+    }
+    catch (e) {
+      errors.push(`${f.name}: ${(e as Error).message}`)
+    }
+  }
+  inputError.value = errors.join('\n')
+  if (!errors.length) showInput.value = false
+}
+
+function onDrop(e: DragEvent) {
+  dragging.value = false
+  const files = e.dataTransfer?.files
+  if (files?.length) return addFiles(files)
+  const text = e.dataTransfer?.getData('text/plain')
+  if (text) {
+    try {
+      addSource('ドロップ', text)
+    }
+    catch (err) {
+      inputError.value = (err as Error).message
+      showInput.value = true
+    }
+  }
+}
+
+function removeSource(id: string) {
+  sources.value = sources.value.filter(s => s.id !== id)
+}
+function clearAll() {
+  if (confirm('投下した JSON をすべて消しますか？')) sources.value = []
+}
+
+// ---- 再生 ----
+const voices = useVoices()
+const langVoices = computed(() => {
+  const base = settings.value.defaultLang.slice(0, 2)
+  return voices.value.filter(v => v.lang.toLowerCase().startsWith(base))
+})
+
+const lineEls = new Map<string, HTMLElement>()
+const setLineEl = (id: string) => (el: unknown) => {
+  if (el instanceof HTMLElement) lineEls.set(id, el)
+  else lineEls.delete(id)
+}
+
+const bg = useBackgroundAudio({
+  play: () => play(),
+  pause: () => player.stop(),
+  next: () => player.next(),
+  prev: () => player.prev(),
+})
+
+const player = useSpeechPlayer({
+  lines,
+  settings,
+  voices,
+  onLineStart(line) {
+    bg.setMetadata(line.text, line.scene ?? 'Italiano')
+    if (document.visibilityState === 'visible') {
+      lineEls.get(line.id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    }
+  },
+})
+
+function play(from?: number) {
+  if (ui.value.background) bg.start()
+  player.play(from)
+}
+function togglePlay() {
+  if (player.playing.value) player.stop()
+  else play()
+}
+watch(player.playing, (p) => {
+  if (!p) bg.stop()
+})
+watch(() => ui.value.background, (on) => {
+  if (!on) bg.stop()
+  else if (player.playing.value) bg.start()
+})
+
+const currentScene = computed(() => player.current.value?.scene ?? NO_SCENE)
+
+const ranges: { value: PlayRange, label: string }[] = [
+  { value: 'line', label: '1文' },
+  { value: 'scene', label: 'シーン' },
+  { value: 'all', label: '全体' },
+]
+
+const wake = useWakeLock(computed(() => ui.value.wakeLock))
+const wakeActive = wake.active
+const showSettings = ref(false)
+
+// キーボード: Space 再生/停止、←→ 前後
+function onKey(e: KeyboardEvent) {
+  const t = e.target as HTMLElement
+  if (t.closest('input, textarea, select, button')) return
+  if (e.code === 'Space') {
+    e.preventDefault()
+    togglePlay()
+  }
+  else if (e.key === 'ArrowRight') player.next()
+  else if (e.key === 'ArrowLeft') player.prev()
+}
+onMounted(() => window.addEventListener('keydown', onKey))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+
+const supported = typeof window !== 'undefined' && 'speechSynthesis' in window
+const playing = player.playing
+const index = player.index
+const current = player.current
+const speakingPart = player.speakingPart
+</script>
+
+<template>
+  <div
+    class="app"
+    @dragover.prevent="dragging = true"
+    @dragleave.self="dragging = false"
+    @drop.prevent="onDrop"
+  >
+    <header class="top">
+      <h1><span class="flag" aria-hidden="true" />Italiano Speaker</h1>
+      <div class="top-actions">
+        <span v-if="wake.supported" class="badge" :class="{ on: wakeActive }" :title="wakeActive ? '画面は消灯しません' : 'スリープ防止は無効'">
+          {{ wakeActive ? '☀︎ 点灯維持' : '☾ 通常' }}
+        </span>
+        <button class="btn primary" @click="showInput = !showInput">
+          ＋ JSON を追加
+        </button>
+      </div>
+    </header>
+
+    <p v-if="!supported" class="warn">
+      このブラウザは Web Speech API（speechSynthesis）に対応していません。
+    </p>
+
+    <section v-if="showInput || !sources.length" class="panel input">
+      <p class="hint">
+        スキルが出力した JSON を貼り付けるか、ファイルをドロップしてください。何回でも追加でき、すべて1つにまとめて <code>scene</code> ごとに並べます。
+      </p>
+      <textarea v-model="pasteText" rows="8" placeholder="[{ &quot;scene&quot;: &quot;Al bar&quot;, &quot;italian&quot;: &quot;Un caffè, per favore.&quot;, &quot;japanese&quot;: &quot;コーヒーをください&quot; }]" />
+      <div class="row">
+        <button class="btn primary" :disabled="!pasteText.trim()" @click="addPasted">
+          追加
+        </button>
+        <label class="btn">
+          ファイルを選ぶ
+          <input type="file" accept=".json,.jsonl,.txt,application/json" multiple hidden @change="addFiles(($event.target as HTMLInputElement).files)">
+        </label>
+        <button v-if="sources.length" class="btn ghost" @click="showInput = false">
+          閉じる
+        </button>
+      </div>
+      <pre v-if="inputError" class="error">{{ inputError }}</pre>
+
+      <ul v-if="sources.length" class="sources">
+        <li v-for="s in sources" :key="s.id">
+          <span>{{ s.name }}</span>
+          <small>{{ lineCountBySource[s.id] ?? 0 }} 文</small>
+          <button class="icon" title="削除" @click="removeSource(s.id)">
+            ✕
+          </button>
+        </li>
+        <li class="sources-foot">
+          <small>合計 {{ lines.length }} 文 / {{ groups.length }} シーン</small>
+          <button class="btn ghost small" @click="clearAll">
+            すべて消す
+          </button>
+        </li>
+      </ul>
+    </section>
+
+    <main v-if="lines.length" class="main">
+      <section class="now" :class="{ playing }">
+        <div class="now-meta">
+          <span class="scene-name">{{ currentScene }}</span>
+          <span class="pos">{{ index + 1 }} / {{ lines.length }}</span>
+        </div>
+        <template v-if="current">
+          <p v-if="current.speaker" class="speaker">
+            {{ current.speaker }}
+          </p>
+          <p class="text" :class="{ speaking: speakingPart === 'text' }" lang="it">
+            {{ current.text }}
+          </p>
+          <p
+            v-if="current.translation"
+            class="translation"
+            :class="{ hidden: !ui.showTranslation, speaking: speakingPart === 'translation' }"
+            :title="ui.showTranslation ? 'タップで隠す' : 'タップで表示'"
+            @click="ui.showTranslation = !ui.showTranslation"
+          >
+            {{ current.translation }}
+          </p>
+          <p v-if="current.note && ui.showTranslation" class="note">
+            {{ current.note }}
+          </p>
+        </template>
+      </section>
+
+      <section class="scenes">
+        <div v-for="g in groups" :key="g.name" class="scene" :class="{ active: g.name === currentScene }">
+          <div class="scene-head">
+            <h2>{{ g.name }}</h2>
+            <small>{{ g.lines.length }} 文</small>
+            <button class="btn small" @click="play(g.start)">
+              ▶ ここから
+            </button>
+          </div>
+          <ol>
+            <li
+              v-for="(l, i) in g.lines"
+              :key="l.id"
+              :ref="setLineEl(l.id)"
+              :class="{ current: g.start + i === index }"
+              @click="play(g.start + i)"
+            >
+              <span v-if="l.speaker" class="li-speaker">{{ l.speaker }}</span>
+              <span class="li-text" lang="it">{{ l.text }}</span>
+              <span v-if="l.translation && ui.showTranslation" class="li-trans">{{ l.translation }}</span>
+            </li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <footer v-if="lines.length" class="controls">
+      <div v-if="showSettings" class="settings">
+        <label>
+          <span>速さ <b>{{ settings.rate.toFixed(2) }}×</b></span>
+          <input v-model.number="settings.rate" type="range" min="0.5" max="1.5" step="0.05">
+        </label>
+        <label>
+          <span>文の間 <b>{{ (settings.pauseMs / 1000).toFixed(1) }}秒</b></span>
+          <input v-model.number="settings.pauseMs" type="range" min="0" max="5000" step="100">
+        </label>
+        <label>
+          <span>各文の繰り返し <b>{{ settings.repeat }}回</b></span>
+          <input v-model.number="settings.repeat" type="range" min="1" max="5" step="1">
+        </label>
+        <label>
+          <span>声</span>
+          <select v-model="settings.voiceURI">
+            <option value="">自動</option>
+            <option v-for="v in langVoices" :key="v.voiceURI" :value="v.voiceURI">
+              {{ v.name }} ({{ v.lang }})
+            </option>
+          </select>
+        </label>
+        <label class="check"><input v-model="settings.readTranslation" type="checkbox"> 訳も読み上げる</label>
+        <label class="check"><input v-model="ui.showTranslation" type="checkbox"> 訳を表示</label>
+        <label class="check"><input v-model="ui.wakeLock" type="checkbox" :disabled="!wake.supported"> タブ表示中は画面を消灯しない</label>
+        <label class="check"><input v-model="ui.background" type="checkbox"> バックグラウンド再生（ロック画面から操作）</label>
+      </div>
+
+      <div class="bar">
+        <div class="seg" role="radiogroup" aria-label="再生範囲">
+          <button
+            v-for="r in ranges"
+            :key="r.value"
+            role="radio"
+            :aria-checked="settings.range === r.value"
+            :class="{ on: settings.range === r.value }"
+            @click="settings.range = r.value"
+          >
+            {{ r.label }}
+          </button>
+        </div>
+        <button class="toggle" :class="{ on: settings.loop }" :aria-pressed="settings.loop" title="ループ" @click="settings.loop = !settings.loop">
+          🔁 <span>ループ</span>
+        </button>
+
+        <div class="transport">
+          <button class="round" title="前へ (←)" @click="player.prev()">
+            ⏮
+          </button>
+          <button class="round big" :title="playing ? '停止 (Space)' : '再生 (Space)'" @click="togglePlay">
+            {{ playing ? '⏸' : '▶' }}
+          </button>
+          <button class="round" title="次へ (→)" @click="player.next()">
+            ⏭
+          </button>
+        </div>
+
+        <button class="toggle" :class="{ on: showSettings }" title="設定" @click="showSettings = !showSettings">
+          ⚙︎
+        </button>
+      </div>
+    </footer>
+
+    <div v-if="dragging" class="drop">
+      JSON をドロップして追加
+    </div>
+  </div>
+</template>
+
+<style>
+:root {
+  --bg: #f6f4ef;
+  --surface: #ffffff;
+  --text: #1d1d1b;
+  --muted: #6f6b63;
+  --line: #e3ded4;
+  --green: #0f7b4a;
+  --green-soft: #e3f2ea;
+  --red: #c8372d;
+  --shadow: 0 1px 2px rgb(0 0 0 / 6%), 0 4px 16px rgb(0 0 0 / 5%);
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151513;
+    --surface: #1f1f1c;
+    --text: #ece9e2;
+    --muted: #9c978c;
+    --line: #34332e;
+    --green: #3fbf7f;
+    --green-soft: #1d3127;
+    --red: #ec6b61;
+    --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body {
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  line-height: 1.6;
+  -webkit-tap-highlight-color: transparent;
+}
+button, select, input, textarea { font: inherit; color: inherit; }
+
+.app { max-width: 860px; margin: 0 auto; padding: 0 16px 200px; min-height: 100dvh; }
+
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 0; }
+.top h1 { font-size: 1.15rem; margin: 0; white-space: nowrap; display: flex; align-items: center; gap: 10px; }
+.flag { width: 22px; height: 15px; border-radius: 2px; background: linear-gradient(90deg, #0f7b4a 33.3%, #fff 33.3% 66.6%, #c8372d 66.6%); box-shadow: 0 0 0 1px var(--line); }
+.top-actions { display: flex; align-items: center; gap: 8px; }
+.badge { font-size: .75rem; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; white-space: nowrap; }
+.badge.on { color: var(--green); border-color: var(--green); }
+
+.btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 8px 14px; cursor: pointer; white-space: nowrap; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn.primary { background: var(--green); border-color: var(--green); color: #fff; }
+.btn.ghost { background: transparent; }
+.btn.small { padding: 4px 10px; font-size: .85rem; }
+
+.warn, .error { color: var(--red); white-space: pre-wrap; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: var(--shadow); margin-bottom: 16px; }
+.hint { margin: 0 0 10px; color: var(--muted); font-size: .9rem; }
+.input textarea { width: 100%; border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: var(--bg); font-family: ui-monospace, monospace; font-size: .85rem; resize: vertical; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.sources { list-style: none; padding: 0; margin: 14px 0 0; border-top: 1px solid var(--line); }
+.sources li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.sources li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sources small { color: var(--muted); }
+.sources-foot { justify-content: space-between; border-bottom: 0 !important; }
+.icon { border: 0; background: none; cursor: pointer; color: var(--muted); padding: 4px 8px; }
+
+.now { position: sticky; top: 0; z-index: 2; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; box-shadow: var(--shadow); margin-bottom: 20px; }
+.now.playing { border-color: var(--green); }
+.now-meta { display: flex; justify-content: space-between; font-size: .8rem; color: var(--muted); }
+.scene-name { color: var(--green); font-weight: 600; }
+.speaker { margin: 8px 0 0; font-size: .85rem; color: var(--muted); }
+.text { font-size: clamp(1.35rem, 4.5vw, 2rem); font-weight: 600; line-height: 1.35; margin: 6px 0 8px; overflow-wrap: anywhere; }
+.translation { margin: 0; color: var(--muted); font-size: 1.05rem; cursor: pointer; transition: filter .2s; }
+.translation.hidden { filter: blur(6px); user-select: none; }
+.speaking { color: var(--green); }
+.note { margin: 8px 0 0; font-size: .85rem; color: var(--muted); border-left: 3px solid var(--line); padding-left: 10px; white-space: pre-wrap; }
+
+.scene { margin-bottom: 22px; }
+.scene-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.scene-head h2 { font-size: 1rem; margin: 0; }
+.scene-head small { color: var(--muted); flex: 1; }
+.scene.active .scene-head h2 { color: var(--green); }
+.scene ol { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.scene li { display: grid; gap: 2px; padding: 10px 14px; border-top: 1px solid var(--line); cursor: pointer; scroll-margin: 220px 0 160px; }
+.scene li:first-child { border-top: 0; }
+.scene li:hover { background: var(--bg); }
+.scene li.current { background: var(--green-soft); box-shadow: inset 3px 0 0 var(--green); }
+.li-speaker { font-size: .75rem; color: var(--muted); }
+.li-text { overflow-wrap: anywhere; }
+.li-trans { font-size: .85rem; color: var(--muted); }
+
+.controls { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(12px); border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
+.bar, .settings { max-width: 860px; margin: 0 auto; }
+.bar { display: flex; align-items: center; gap: 8px; }
+.transport { display: flex; align-items: center; gap: 8px; margin: 0 auto; }
+.round { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); cursor: pointer; font-size: 1rem; }
+.round.big { width: 58px; height: 58px; background: var(--green); border-color: var(--green); color: #fff; font-size: 1.4rem; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.seg button { border: 0; background: transparent; padding: 7px 10px; cursor: pointer; font-size: .85rem; white-space: nowrap; }
+.seg button.on { background: var(--green); color: #fff; }
+.toggle { border: 1px solid var(--line); background: transparent; border-radius: 10px; padding: 7px 10px; cursor: pointer; font-size: .85rem; white-space: nowrap; opacity: .55; }
+.toggle.on { opacity: 1; border-color: var(--green); color: var(--green); }
+.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 20px; padding: 6px 0 12px; font-size: .88rem; }
+.settings label { display: grid; gap: 4px; }
+.settings label.check { display: flex; align-items: center; gap: 8px; }
+.settings select { border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: var(--bg); }
+.settings input[type="range"] { accent-color: var(--green); width: 100%; }
+
+.drop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: color-mix(in srgb, var(--green) 25%, transparent); border: 4px dashed var(--green); font-size: 1.3rem; font-weight: 600; pointer-events: none; }
+
+@media (max-width: 560px) {
+  .bar { flex-wrap: wrap; justify-content: space-between; }
+  .transport { order: -1; width: 100%; justify-content: center; margin-bottom: 4px; }
+  .toggle span { display: none; }
+  .top h1 { font-size: .95rem; }
+  .top .btn.primary { padding: 6px 10px; font-size: .85rem; }
+  .app { padding-bottom: 240px; }
+}
+</style>
