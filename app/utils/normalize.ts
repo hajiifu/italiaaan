@@ -144,7 +144,7 @@ export function missingPages(ranges: PageRange[]): string[] {
  * 日本語は 1 文字あたりの読み上げ時間が長いので、1 回あたり 80 文字程度に抑える。
  */
 export function splitForSpeech(text: string, max = 80): string[] {
-  const sentences = (text.match(/[^.!?。！？…]+(?:[.!?。！？…]+["'”’」』)]*|$)/g) ?? [text])
+  const sentences = (text.match(/[.!?。！？…]*[^.!?。！？…]+(?:[.!?。！？…]+["'”’」』)]*|$)/g) ?? [text])
     .map(s => s.trim())
     .filter(Boolean)
   const pieces: string[] = []

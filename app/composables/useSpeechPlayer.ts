@@ -53,12 +53,20 @@ export const voicesForLang = (voices: SpeechSynthesisVoice[], lang: string) => {
   return voices.filter(v => v.lang.toLowerCase().replace('_', '-').startsWith(base))
 }
 
+/**
+ * macOS / iOS の Eloquence 系の声（Eddy, Flo, Grandma, Grandpa, Reed, Rocko, Sandy, Shelley）。
+ * 古い合成方式で、読みが遅く ―― や …… で間を取らないので、他に声があれば使わない。
+ */
+const isEloquence = (v: SpeechSynthesisVoice) =>
+  /eloquence/i.test(v.voiceURI) || /^(Eddy|Flo|Grandma|Grandpa|Reed|Rocko|Sandy|Shelley)\b/.test(v.name)
+
 /** 品質の良さそうな順に並べる */
 export function rankVoices(voices: SpeechSynthesisVoice[]) {
   const score = (v: SpeechSynthesisVoice) =>
     (/premium|enhanced|natural|neural/i.test(v.name) ? 4 : 0)
     + (/google/i.test(v.name) ? 2 : 0)
     + (v.localService ? 1 : 0)
+    - (isEloquence(v) ? 10 : 0)
   return [...voices].sort((a, b) => score(b) - score(a))
 }
 
@@ -98,8 +106,8 @@ export function useSpeechPlayer(opts: {
   const speakingPart = ref<'speaker' | 'content' | null>(null)
 
   let runId = 0
-  // Chrome は参照が切れた utterance の onend を落とすことがあるので保持しておく
-  let currentUtterance: SpeechSynthesisUtterance | null = null
+  // Chrome は参照が切れた utterance の onend を落とすことがあるので、読み終わるまで保持しておく
+  const alive = new Set<SpeechSynthesisUtterance>()
 
   const current = computed(() => lines.value[index.value])
 
@@ -124,13 +132,15 @@ export function useSpeechPlayer(opts: {
         if (done) return
         done = true
         clearTimeout(guard)
+        alive.delete(u)
         resolve()
       }
-      // onend が来ないブラウザのバグ対策（文字数から十分長めに見積もる）
-      const guard = setTimeout(finish, Math.max(8000, (text.length * 250) / settings.value.rate))
+      // onend が来ないブラウザのバグ対策。遅い声（Eddy で 1 文字 0.23 秒ほど）でも
+      // 読み終わる前に次へ進まないよう、1 文字 0.5 秒で見積もる
+      const guard = setTimeout(finish, Math.max(10000, (text.length * 500) / settings.value.rate))
       u.onend = finish
       u.onerror = finish
-      currentUtterance = u
+      alive.add(u)
       speechSynthesis.speak(u)
     })
   }
@@ -221,7 +231,7 @@ export function useSpeechPlayer(opts: {
     playing.value = false
     speakingPart.value = null
     speechSynthesis.cancel()
-    currentUtterance = null
+    alive.clear()
   }
 
   function step(delta: number) {
