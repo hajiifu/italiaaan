@@ -1,13 +1,19 @@
 /**
  * バックグラウンド再生の補助。
  *
- * speechSynthesis 単体だと、タブが裏に回ったときにタイマーが間引かれたり
- * OS にメディア再生中と見なされずに止められたりする。
- * ほぼ無音の音声をループ再生しておくと「音を出しているページ」扱いになり、
- * Media Session（ロック画面・通知のコントロール）も使えるようになる。
+ * speechSynthesis の読み上げは <audio> のような「メディア」として扱われないので、
+ * タブが裏に回ると Media Session（ロック画面・通知・メディアキー）が出ず、
+ * 端末によってはページごと凍結される。
+ * そこで、裏に回っている間だけ聞こえない音声をループ再生してメディア再生中として扱わせる。
+ *
+ * 電池の消費と他アプリへの影響を減らすための方針:
+ * - 表に出ている間は鳴らさない（タブが見えている間はこの細工がいらない）
+ * - 再生ボタン（ユーザー操作）の中で一度だけ再生して止め、後から play() できるようにしておく
+ * - OS や他のアプリに止められたら（通話・イヤホンを抜いた・他アプリの再生など）鳴らし直さない
  */
 
-function makeNearSilentWav(seconds = 2, sampleRate = 8000): string {
+/** 8kHz・16bit・モノラル。Android の通知は 5 秒以上のメディアにしか出ないので 10 秒にする（約 160KB） */
+function makeNearSilentWav(seconds = 10, sampleRate = 8000): string {
   const samples = seconds * sampleRate
   const buf = new ArrayBuffer(44 + samples * 2)
   const v = new DataView(buf)
@@ -25,7 +31,7 @@ function makeNearSilentWav(seconds = 2, sampleRate = 8000): string {
   v.setUint16(34, 16, true)
   w(36, 'data')
   v.setUint32(40, samples * 2, true)
-  // 完全な無音だと「再生していない」と判定するブラウザがあるので、聞こえない程度の振幅を入れる
+  // 全部 0 だと無音のメディアとして扱うブラウザがあるので、最小の振幅（±1）を入れる。耳には聞こえない
   for (let i = 0; i < samples; i++) v.setInt16(44 + i * 2, i % 2 ? 1 : -1, true)
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
 }
@@ -38,15 +44,42 @@ export interface MediaHandlers {
 }
 
 export function useBackgroundAudio(handlers: MediaHandlers) {
-  let audio: HTMLAudioElement | null = null
   const hasMediaSession = typeof navigator !== 'undefined' && 'mediaSession' in navigator
+  let audio: HTMLAudioElement | null = null
+  /** 読み上げ中で、バックグラウンド再生が有効 */
+  let wanted = false
+  /** 自分で止めた pause イベントを外からの停止と区別する */
+  let selfPausing = false
+  /** OS などに止められたので、次にユーザーが再生するまで鳴らさない */
+  let interrupted = false
 
   function ensureAudio() {
     if (audio) return audio
     audio = new Audio(makeNearSilentWav())
     audio.loop = true
     audio.volume = 0.01
+    audio.addEventListener('pause', () => {
+      if (selfPausing) {
+        selfPausing = false
+        return
+      }
+      if (wanted) interrupted = true
+    })
     return audio
+  }
+
+  function pauseSelf() {
+    if (audio && !audio.paused) {
+      selfPausing = true
+      audio.pause()
+    }
+  }
+
+  function sync() {
+    if (!audio) return
+    const shouldPlay = wanted && !interrupted && document.visibilityState === 'hidden'
+    if (shouldPlay && audio.paused) audio.play().catch(() => {})
+    else if (!shouldPlay) pauseSelf()
   }
 
   function setupMediaSession() {
@@ -65,29 +98,36 @@ export function useBackgroundAudio(handlers: MediaHandlers) {
     set('previoustrack', handlers.prev)
   }
 
-  /** ユーザー操作の中で呼ぶこと（自動再生制限のため） */
-  async function start() {
+  /** ユーザー操作の中で呼ぶこと（自動再生制限を解くため） */
+  function start() {
     const a = ensureAudio()
     setupMediaSession()
-    try {
-      await a.play()
+    wanted = true
+    interrupted = false
+    if (a.paused) {
+      // ここで一度鳴らしておくと、あとでタブが裏に回ったときに play() できる
+      a.play().then(sync, () => {})
     }
-    catch {}
+    else sync()
     if (hasMediaSession) navigator.mediaSession.playbackState = 'playing'
   }
 
   function stop() {
-    audio?.pause()
+    wanted = false
+    pauseSelf()
     if (hasMediaSession) navigator.mediaSession.playbackState = 'paused'
   }
 
   function setMetadata(title: string, artist: string) {
     if (!hasMediaSession) return
-    navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: 'Italiano Speaker' })
+    navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: 'Italiaaan' })
   }
 
+  onMounted(() => document.addEventListener('visibilitychange', sync))
   onBeforeUnmount(() => {
-    audio?.pause()
+    document.removeEventListener('visibilitychange', sync)
+    wanted = false
+    pauseSelf()
     if (audio?.src) URL.revokeObjectURL(audio.src)
     audio = null
   })

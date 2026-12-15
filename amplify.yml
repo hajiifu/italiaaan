@@ -1,0 +1,25 @@
+# AWS Amplify Hosting のビルド設定
+# ssr: false の SPA なので、nuxt generate で静的ファイルを出して配信する（SSR 用のコンピューティングは使わない）
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        # .nvmrc のバージョン（Node 26.15.0）を入れる
+        - nvm install
+        - nvm use
+        # Node 25 以降は corepack が同梱されないので npm で入れる（package.json の packageManager と揃える）
+        - npm install -g pnpm@12.29.0
+        - pnpm config set store-dir .pnpm-store
+        - pnpm install --frozen-lockfile
+    build:
+      commands:
+        # Amplify 上だと Nitro が SSR 用の aws-amplify プリセットを選ぶので、静的出力に固定する
+        - NITRO_PRESET=static pnpm generate
+  artifacts:
+    baseDirectory: .output/public
+    files:
+      - '**/*'
+  cache:
+    paths:
+      - .pnpm-store/**/*

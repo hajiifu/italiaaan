@@ -9,8 +9,8 @@ interface Source {
   data: unknown[]
 }
 
-const sources = usePersisted<Source[]>('italian:sources', [])
-const settings = usePersisted<PlayerSettings>('italian:settings', {
+const sources = usePersisted<Source[]>('italiaaan:sources', [])
+const settings = usePersisted<PlayerSettings>('italiaaan:settings', {
   rate: 0.9,
   pauseMs: 1200,
   repeat: 1,
@@ -20,9 +20,9 @@ const settings = usePersisted<PlayerSettings>('italian:settings', {
   readTranslation: false,
   defaultLang: 'it-IT',
 })
-const ui = usePersisted('italian:ui', {
+const ui = usePersisted('italiaaan:ui', {
   showTranslation: true,
-  wakeLock: true,
+  wakeMode: 'always' as 'always' | 'playing' | 'off',
   background: true,
 })
 
@@ -172,7 +172,22 @@ const ranges: { value: PlayRange, label: string }[] = [
   { value: 'all', label: '全体' },
 ]
 
-const wake = useWakeLock(computed(() => ui.value.wakeLock))
+// 自動消灯: always = タブ表示中はずっと点灯 / playing = 再生中だけ点灯 / off = OS の設定どおり消灯
+type WakeMode = 'always' | 'playing' | 'off'
+const wakeModes: { value: WakeMode, label: string, badge: string }[] = [
+  { value: 'always', label: 'タブ表示中は消灯しない', badge: '☀︎ 常に点灯' },
+  { value: 'playing', label: '再生中だけ消灯しない', badge: '▶︎ 再生中は点灯' },
+  { value: 'off', label: '自動消灯する（端末の設定どおり）', badge: '☾ 自動消灯' },
+]
+if (!wakeModes.some(m => m.value === ui.value.wakeMode)) ui.value.wakeMode = 'always'
+const wakeMode = computed(() => wakeModes.find(m => m.value === ui.value.wakeMode) ?? wakeModes[0]!)
+function cycleWakeMode() {
+  const i = wakeModes.findIndex(m => m.value === ui.value.wakeMode)
+  ui.value.wakeMode = wakeModes[(i + 1) % wakeModes.length]!.value
+}
+const wake = useWakeLock(computed(() =>
+  ui.value.wakeMode === 'always' || (ui.value.wakeMode === 'playing' && player.playing.value),
+))
 const wakeActive = wake.active
 const showSettings = ref(false)
 
@@ -205,11 +220,17 @@ const speakingPart = player.speakingPart
     @drop.prevent="onDrop"
   >
     <header class="top">
-      <h1><span class="flag" aria-hidden="true" />Italiano Speaker</h1>
+      <h1><span class="flag" aria-hidden="true" />Italiaaan</h1>
       <div class="top-actions">
-        <span v-if="wake.supported" class="badge" :class="{ on: wakeActive }" :title="wakeActive ? '画面は消灯しません' : 'スリープ防止は無効'">
-          {{ wakeActive ? '☀︎ 点灯維持' : '☾ 通常' }}
-        </span>
+        <button
+          v-if="wake.supported"
+          class="badge"
+          :class="{ on: wakeActive }"
+          :title="`${wakeMode.label}（タップで切り替え）`"
+          @click="cycleWakeMode"
+        >
+          {{ wakeMode.badge }}
+        </button>
         <button class="btn primary" @click="showInput = !showInput">
           ＋ JSON を追加
         </button>
@@ -335,7 +356,12 @@ const speakingPart = player.speakingPart
         </label>
         <label class="check"><input v-model="settings.readTranslation" type="checkbox"> 訳も読み上げる</label>
         <label class="check"><input v-model="ui.showTranslation" type="checkbox"> 訳を表示</label>
-        <label class="check"><input v-model="ui.wakeLock" type="checkbox" :disabled="!wake.supported"> タブ表示中は画面を消灯しない</label>
+        <label>
+          <span>画面の消灯</span>
+          <select v-model="ui.wakeMode" :disabled="!wake.supported">
+            <option v-for="m in wakeModes" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </label>
         <label class="check"><input v-model="ui.background" type="checkbox"> バックグラウンド再生（ロック画面から操作）</label>
       </div>
 
@@ -421,7 +447,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .top h1 { font-size: 1.15rem; margin: 0; white-space: nowrap; display: flex; align-items: center; gap: 10px; }
 .flag { width: 22px; height: 15px; border-radius: 2px; background: linear-gradient(90deg, #0f7b4a 33.3%, #fff 33.3% 66.6%, #c8372d 66.6%); box-shadow: 0 0 0 1px var(--line); }
 .top-actions { display: flex; align-items: center; gap: 8px; }
-.badge { font-size: .75rem; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; white-space: nowrap; }
+.badge { background: transparent; cursor: pointer; font-size: .75rem; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; white-space: nowrap; }
 .badge.on { color: var(--green); border-color: var(--green); }
 
 .btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 8px 14px; cursor: pointer; white-space: nowrap; }

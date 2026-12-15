@@ -1,13 +1,30 @@
 {
-  "name": "italian",
+  "name": "italiaaan",
   "type": "module",
   "private": true,
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=26.15.0",
+    "pnpm": ">=12.29.0"
+  },
+  "volta": {
+    "node": "26.15.0",
+    "pnpm": "12.29.0"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.15.0",
+      "onFail": "download"
+    }
+  },
   "scripts": {
     "build": "nuxt build",
     "dev": "nuxt dev",
     "generate": "nuxt generate",
     "preview": "nuxt preview",
-    "postinstall": "nuxt prepare"
+    "postinstall": "nuxt prepare",
+    "typecheck": "nuxt typecheck"
   },
   "dependencies": {
     "nuxt": "^4.7.1",
