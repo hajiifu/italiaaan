@@ -20,6 +20,8 @@ export interface PlayerSettings {
   loop: boolean
   /** セリフの前に話者名を読む */
   readSpeaker: boolean
+  /** 登場人物ごとの声の高さの差（0 = 差なし、1 = 標準） */
+  pitchSpread: number
 }
 
 /** 台本は常に日本語で読む */
@@ -72,29 +74,32 @@ export function rankVoices(voices: SpeechSynthesisVoice[]) {
 }
 
 export interface Cast {
-  /** ト書き・話者名を読む声（固定） */
-  narrator?: SpeechSynthesisVoice
-  /** 登場人物ごとの声 */
-  bySpeaker: Map<string, SpeechSynthesisVoice | undefined>
-  /** 登場人物に別々の声を割り振れたか（足りなければ全員同じ声） */
-  distributed: boolean
+  /** 全員が使う声（日本語の声の先頭） */
+  voice?: SpeechSynthesisVoice
+  /** 登場人物ごとの声の高さ（ト書き・話者名は 1） */
+  pitchBySpeaker: Map<string, number>
 }
 
 /**
- * 声の割り振り。一番良い声をト書きに固定し、残りの声が登場人物の数以上あれば
- * 1人1声で割り振る。足りなければ登場人物は全員同じ声（できればト書きとは別の声）にする。
- * Eloquence 系の声は読み飛ばしがあるので数に入れない（それしかないときだけ使う）。
+ * 登場人物ごとの高さのずれ。高い・低いを交互にして、初登場が近い人ほど離れるようにする。
+ * 10 人を超えたら繰り返す（同じ高さの人が出る）。
  */
-export function castVoices(voices: SpeechSynthesisVoice[], speakers: string[]): Cast {
+const PITCH_STEPS = [-0.2, 0.25, -0.1, 0.15, -0.3, 0.35, -0.15, 0.1, -0.25, 0.3]
+
+/**
+ * 声の割り振り。日本語の声の先頭（例: Kyoko）を全員で使い、登場人物は声の高さで分ける。
+ * ト書き・話者名は高さ 1（そのまま）。
+ * Eloquence 系の声は読み飛ばしがあるので、それしかないときだけ使う。
+ */
+export function castVoices(voices: SpeechSynthesisVoice[], speakers: string[], spread: number): Cast {
   const all = rankVoices(voicesForLang(voices, LANG))
   const usable = all.filter(v => !isEloquence(v))
-  const ranked = usable.length ? usable : all
-  const narrator = ranked[0]
-  const rest = ranked.slice(1)
-  const distributed = speakers.length > 0 && rest.length >= speakers.length
-  const common = rest[0] ?? narrator
-  const bySpeaker = new Map(speakers.map((sp, i) => [sp, distributed ? rest[i] : common]))
-  return { narrator, bySpeaker, distributed }
+  const voice = (usable.length ? usable : all)[0]
+  const pitchBySpeaker = new Map(speakers.map((sp, i) => {
+    const p = 1 + PITCH_STEPS[i % PITCH_STEPS.length]! * spread
+    return [sp, Math.round(Math.min(1.9, Math.max(0.3, p)) * 100) / 100]
+  }))
+  return { voice, pitchBySpeaker }
 }
 
 export function useSpeechPlayer(opts: {
@@ -117,15 +122,17 @@ export function useSpeechPlayer(opts: {
 
   /** 登場人物（初登場順） */
   const speakers = computed(() => [...new Set(lines.value.flatMap(l => (l.kind === 'dialogue' && l.speaker ? [l.speaker] : [])))])
-  const cast = computed(() => castVoices(voices.value, speakers.value))
+  const cast = computed(() => castVoices(voices.value, speakers.value, settings.value.pitchSpread ?? 1))
 
-  function speakOne(text: string, voice: SpeechSynthesisVoice | undefined, id: number): Promise<void> {
+  function speakOne(text: string, pitch: number, id: number): Promise<void> {
     return new Promise((resolve) => {
       if (id !== runId) return resolve()
       const u = new SpeechSynthesisUtterance(text)
       u.lang = LANG
       u.rate = settings.value.rate
+      u.pitch = pitch
       try {
+        const voice = cast.value.voice
         if (voice) u.voice = voice
       }
       catch {
@@ -149,10 +156,10 @@ export function useSpeechPlayer(opts: {
     })
   }
 
-  async function speak(text: string, voice: SpeechSynthesisVoice | undefined, id: number) {
+  async function speak(text: string, pitch: number, id: number) {
     for (const piece of splitForSpeech(text)) {
       if (id !== runId) return
-      await speakOne(piece, voice, id)
+      await speakOne(piece, pitch, id)
     }
   }
 
@@ -183,15 +190,15 @@ export function useSpeechPlayer(opts: {
       if (line.kind === 'dialogue') {
         if (line.speaker && settings.value.readSpeaker && line.speaker !== lastSpeaker) {
           speakingPart.value = 'speaker'
-          await speakOne(line.speaker, cast.value.narrator, id)
+          await speakOne(line.speaker, 1, id)
           if (id !== runId) return
           await sleep(200)
         }
         lastSpeaker = line.speaker
       }
       speakingPart.value = 'content'
-      const voice = line.kind === 'dialogue' && line.speaker ? cast.value.bySpeaker.get(line.speaker) : cast.value.narrator
-      await speak(line.content, voice, id)
+      const pitch = line.kind === 'dialogue' && line.speaker ? (cast.value.pitchBySpeaker.get(line.speaker) ?? 1) : 1
+      await speak(line.content, pitch, id)
       speakingPart.value = null
       if (id !== runId) return
 

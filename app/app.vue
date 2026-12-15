@@ -22,6 +22,7 @@ const settings = usePersisted<PlayerSettings>('italiaaan:settings', {
   range: 'scene',
   loop: true,
   readSpeaker: false,
+  pitchSpread: 1,
 })
 const ui = usePersisted('italiaaan:ui', {
   wakeMode: 'always' as 'always' | 'playing' | 'off',
@@ -195,6 +196,13 @@ watch(() => ui.value.background, (on) => {
   if (!on) bg.stop()
   else if (player.playing.value) bg.start()
 })
+
+const PITCH_SPREADS = [
+  { value: 0, label: 'なし' },
+  { value: 0.5, label: '小' },
+  { value: 1, label: '中' },
+  { value: 1.5, label: '大' },
+]
 
 const ranges: { value: PlayRange, label: string }[] = [
   { value: 'line', label: '1ブロック' },
@@ -380,12 +388,28 @@ const speakers = player.speakers
           <span>ブロックの間 <b>{{ (settings.pauseMs / 1000).toFixed(1) }}秒</b></span>
           <input v-model.number="settings.pauseMs" type="range" min="0" max="5000" step="100">
         </label>
+        <div class="field">
+          <span>登場人物の声の高さの差</span>
+          <div class="seg" role="radiogroup" aria-label="声の高さの差">
+            <button
+              v-for="o in PITCH_SPREADS"
+              :key="o.value"
+              type="button"
+              role="radio"
+              :aria-checked="settings.pitchSpread === o.value"
+              :class="{ on: settings.pitchSpread === o.value }"
+              @click="settings.pitchSpread = o.value"
+            >
+              {{ o.label }}
+            </button>
+          </div>
+        </div>
         <div class="field cast">
-          <span>声の割り振り<small v-if="speakers.length">（{{ cast.distributed ? '登場人物ごと' : `声が足りないので登場人物は全員同じ声・${speakers.length}人` }}）</small></span>
+          <span>声<small>（{{ cast.voice?.name ?? '日本語の声がありません' }}・登場人物は高さで分ける）</small></span>
           <ul>
-            <li><b>ト書き・話者名</b>{{ cast.narrator?.name ?? '—' }}</li>
+            <li><b>ト書き・話者名</b>高さ 1.00</li>
             <li v-for="sp in speakers" :key="sp">
-              <b>{{ sp }}</b>{{ cast.bySpeaker.get(sp)?.name ?? '—' }}
+              <b>{{ sp }}</b>高さ {{ (cast.pitchBySpeaker.get(sp) ?? 1).toFixed(2) }}
             </li>
           </ul>
         </div>
@@ -397,7 +421,7 @@ const speakers = player.speakers
           </select>
         </label>
         <label class="check"><input v-model="ui.background" type="checkbox"> バックグラウンド再生（ロック画面から操作）</label>
-        <p v-if="!cast.narrator" class="warn small-note">
+        <p v-if="!cast.voice" class="warn small-note">
           この端末には日本語の声が入っていません。OS の設定で日本語の音声を追加してください。
         </p>
       </div>
