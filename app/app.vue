@@ -1,99 +1,138 @@
 <script setup lang="ts">
-import type { Line } from '~/utils/normalize'
-import { RATES, snapRate } from '~/composables/useSpeechPlayer'
-import type { PlayerSettings, PlayRange } from '~/composables/useSpeechPlayer'
+import type { Block, PageRange } from '~/utils/normalize'
+import { RATES, snapRate, voicesForLang } from '~/composables/useSpeechPlayer'
+import type { PlayerSettings, PlayLine, PlayRange } from '~/composables/useSpeechPlayer'
 
+/** 1回の投下（Gemini の 10 ページ分の出力 1 つ、または JSON ファイル 1 つ） */
 interface Source {
   id: string
   name: string
   addedAt: number
-  data: unknown[]
+  pages?: PageRange
+  blocks: Block[]
 }
 
 const sources = usePersisted<Source[]>('italiaaan:sources', [])
+// 古い形式（作り直す前）のデータは捨てる
+if (sources.value.some(s => !Array.isArray(s.blocks))) sources.value = sources.value.filter(s => Array.isArray(s.blocks))
+
 const settings = usePersisted<PlayerSettings>('italiaaan:settings', {
   rate: 1,
-  pauseMs: 1200,
+  pauseMs: 800,
   repeat: 1,
   range: 'scene',
   loop: true,
+  lang: 'it-IT',
   voiceURI: '',
   narratorVoiceURI: '',
   readSpeaker: false,
-  readTranslation: false,
-  defaultLang: 'it-IT',
 })
 const ui = usePersisted('italiaaan:ui', {
-  showTranslation: true,
   wakeMode: 'always' as 'always' | 'playing' | 'off',
   background: true,
 })
 
+const LANGS = [
+  { value: 'it-IT', label: 'イタリア語' },
+  { value: 'ja-JP', label: '日本語' },
+  { value: 'en-US', label: '英語' },
+  { value: 'fr-FR', label: 'フランス語' },
+  { value: 'de-DE', label: 'ドイツ語' },
+  { value: 'es-ES', label: 'スペイン語' },
+]
+
 // ---- データ: 全 JSON を1つの配列にして scene でまとめる ----
 const NO_SCENE = '（シーンなし）'
 
-const groups = computed(() => {
-  const map = new Map<string, Line[]>()
-  for (const src of sources.value) {
-    for (const line of normalize(src.data, src.id)) {
-      const key = line.scene ?? NO_SCENE
-      if (!map.has(key)) map.set(key, [])
-      map.get(key)!.push(line)
-    }
+/** ページ範囲が分かるものはページ順、分からないものは追加順で後ろに並べる */
+const orderedSources = computed(() =>
+  [...sources.value].sort((a, b) => {
+    if (a.pages && b.pages) return a.pages.from - b.pages.from
+    if (a.pages) return -1
+    if (b.pages) return 1
+    return a.addedAt - b.addedAt
+  }),
+)
+
+const lines = computed<PlayLine[]>(() => {
+  const out: PlayLine[] = []
+  let sceneName = NO_SCENE
+  let group = -1
+  for (const src of orderedSources.value) {
+    src.blocks.forEach((b, i) => {
+      // scene がないブロックは直前のシーンを引き継ぐ。シーン名が変わったら新しいグループ
+      const name = b.scene ?? sceneName
+      if (name !== sceneName || group < 0) group++
+      sceneName = name
+      out.push({ ...b, id: `${src.id}:${i}`, sourceId: src.id, group, sceneName })
+    })
   }
-  let start = 0
-  return [...map.entries()].map(([name, lines]) => {
-    const g = { name, lines, start }
-    start += lines.length
-    return g
+  return out
+})
+
+const groups = computed(() => {
+  const gs: { key: number, name: string, start: number, lines: PlayLine[] }[] = []
+  lines.value.forEach((l, i) => {
+    const last = gs[gs.length - 1]
+    if (last && last.key === l.group) last.lines.push(l)
+    else gs.push({ key: l.group, name: l.sceneName, start: i, lines: [l] })
   })
+  return gs
 })
-const lines = computed(() => groups.value.flatMap(g => g.lines))
-const lineCountBySource = computed(() => {
-  const m: Record<string, number> = {}
-  for (const l of lines.value) m[l.sourceId] = (m[l.sourceId] ?? 0) + 1
-  return m
+
+const missing = computed(() => {
+  const ranges = sources.value.flatMap(s => (s.pages ? [s.pages] : []))
+  return missingPages(ranges)
 })
+const totalPages = computed(() => Math.max(0, ...sources.value.map(s => s.pages?.total ?? 0)) || undefined)
 
 // ---- 入力 ----
 const showInput = ref(false)
 const pasteText = ref('')
-const inputError = ref('')
+const inputMessage = ref<{ type: 'error' | 'info', text: string } | null>(null)
 const dragging = ref(false)
 
-function addSource(name: string, text: string) {
-  const data = parseManyJson(text)
+function addSource(fallbackName: string, text: string): string {
+  const { blocks, skipped, pages } = parseInput(text)
   const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
-  if (!normalize(data, id).length) throw new Error(`${name}: 読み上げるテキストが見つかりませんでした`)
-  sources.value.push({ id, name, addedAt: Date.now(), data })
+  const name = pages ? `${pages.from}-${pages.to}ページ` : fallbackName
+  // 同じページ範囲を貼り直したら置き換える
+  const replaced = pages ? sources.value.find(s => s.pages?.from === pages.from && s.pages?.to === pages.to) : undefined
+  const src = { id, name, addedAt: Date.now(), pages, blocks }
+  sources.value = replaced ? sources.value.map(s => (s === replaced ? src : s)) : [...sources.value, src]
+  const notes = [`${name}: ${blocks.length} ブロックを${replaced ? '置き換えました' : '追加しました'}`]
+  if (skipped) notes.push(`形式が合わない ${skipped} 件を読み飛ばしました`)
+  if (!pages) notes.push('「処理範囲」が見つからないので、追加した順に並べます')
+  return notes.join('。')
 }
 
 function addPasted() {
-  inputError.value = ''
+  // 続けて次の 10 ページを貼れるように、入力欄は開いたままにする
+  showInput.value = true
   try {
-    addSource(`貼り付け ${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`, pasteText.value)
+    inputMessage.value = { type: 'info', text: addSource(`貼り付け ${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`, pasteText.value) }
     pasteText.value = ''
-    showInput.value = false
   }
   catch (e) {
-    inputError.value = (e as Error).message
+    inputMessage.value = { type: 'error', text: (e as Error).message }
   }
 }
 
 async function addFiles(files: FileList | File[] | null | undefined) {
   if (!files) return
-  inputError.value = ''
-  const errors: string[] = []
+  const msgs: string[] = []
+  let failed = false
   for (const f of Array.from(files)) {
     try {
-      addSource(f.name, await f.text())
+      msgs.push(addSource(f.name, await f.text()))
     }
     catch (e) {
-      errors.push(`${f.name}: ${(e as Error).message}`)
+      failed = true
+      msgs.push(`${f.name}: ${(e as Error).message}`)
     }
   }
-  inputError.value = errors.join('\n')
-  if (!errors.length) showInput.value = false
+  inputMessage.value = { type: failed ? 'error' : 'info', text: msgs.join('\n') }
+  showInput.value = true
 }
 
 function onDrop(e: DragEvent) {
@@ -101,14 +140,13 @@ function onDrop(e: DragEvent) {
   const files = e.dataTransfer?.files
   if (files?.length) return addFiles(files)
   const text = e.dataTransfer?.getData('text/plain')
-  if (text) {
-    try {
-      addSource('ドロップ', text)
-    }
-    catch (err) {
-      inputError.value = (err as Error).message
-      showInput.value = true
-    }
+  if (!text) return
+  showInput.value = true
+  try {
+    inputMessage.value = { type: 'info', text: addSource('ドロップ', text) }
+  }
+  catch (err) {
+    inputMessage.value = { type: 'error', text: (err as Error).message }
   }
 }
 
@@ -116,7 +154,10 @@ function removeSource(id: string) {
   sources.value = sources.value.filter(s => s.id !== id)
 }
 function clearAll() {
-  if (confirm('投下した JSON をすべて消しますか？')) sources.value = []
+  if (confirm('投下した JSON をすべて消しますか？')) {
+    sources.value = []
+    inputMessage.value = null
+  }
 }
 
 // ---- 再生 ----
@@ -126,13 +167,7 @@ function cycleRate() {
   const i = RATES.indexOf(settings.value.rate as typeof RATES[number])
   settings.value.rate = RATES[(i + 1) % RATES.length]!
 }
-const rateLabel = (r: number) => `${r}×`
-// ト書き・話者名の声はイタリア語か日本語の声から選ぶ
-const narratorVoices = computed(() => voices.value.filter(v => /^(it|ja)/i.test(v.lang)))
-const langVoices = computed(() => {
-  const base = settings.value.defaultLang.slice(0, 2)
-  return voices.value.filter(v => v.lang.toLowerCase().startsWith(base))
-})
+const langVoices = computed(() => voicesForLang(voices.value, settings.value.lang))
 
 const lineEls = new Map<string, HTMLElement>()
 const setLineEl = (id: string) => (el: unknown) => {
@@ -152,7 +187,7 @@ const player = useSpeechPlayer({
   settings,
   voices,
   onLineStart(line) {
-    bg.setMetadata(line.text, line.scene ?? 'Italiano')
+    bg.setMetadata(line.speaker ? `${line.speaker}: ${line.content}` : line.content, line.sceneName)
     if (document.visibilityState === 'visible') {
       lineEls.get(line.id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     }
@@ -175,10 +210,8 @@ watch(() => ui.value.background, (on) => {
   else if (player.playing.value) bg.start()
 })
 
-const currentScene = computed(() => player.current.value?.scene ?? NO_SCENE)
-
 const ranges: { value: PlayRange, label: string }[] = [
-  { value: 'line', label: '1文' },
+  { value: 'line', label: '1ブロック' },
   { value: 'scene', label: 'シーン' },
   { value: 'all', label: '全体' },
 ]
@@ -254,33 +287,38 @@ const speakingPart = player.speakingPart
 
     <section v-if="showInput || !sources.length" class="panel input">
       <p class="hint">
-        スキルが出力した JSON を貼り付けるか、ファイルをドロップしてください。何回でも追加でき、すべて1つにまとめて <code>scene</code> ごとに並べます。
+        Gemini の「Playscript PDF to JSON」の出力を貼り付けるか、JSON ファイルをドロップしてください。返答をまるごと貼っても <code>```json</code> の中だけを読みます。
+        「処理範囲: 1-10ページ」の行があればページ順に並べ、同じ範囲を貼り直すと置き換えます。
       </p>
-      <textarea v-model="pasteText" rows="8" placeholder="[{ &quot;scene&quot;: &quot;Al bar&quot;, &quot;italian&quot;: &quot;Un caffè, per favore.&quot;, &quot;japanese&quot;: &quot;コーヒーをください&quot; }]" />
+      <textarea v-model="pasteText" rows="8" placeholder="処理範囲: 1-10ページ / 全42ページ&#10;```json&#10;[{ &quot;scene&quot;: &quot;Atto primo&quot;, &quot;kind&quot;: &quot;stageDirection&quot;, &quot;content&quot;: &quot;...&quot; }, ...]&#10;```" />
       <div class="row">
         <button class="btn primary" :disabled="!pasteText.trim()" @click="addPasted">
           追加
         </button>
         <label class="btn">
           ファイルを選ぶ
-          <input type="file" accept=".json,.jsonl,.txt,application/json" multiple hidden @change="addFiles(($event.target as HTMLInputElement).files)">
+          <input type="file" accept=".json,.txt,.md,application/json" multiple hidden @change="addFiles(($event.target as HTMLInputElement).files)">
         </label>
         <button v-if="sources.length" class="btn ghost" @click="showInput = false">
           閉じる
         </button>
       </div>
-      <pre v-if="inputError" class="error">{{ inputError }}</pre>
+      <pre v-if="inputMessage" :class="inputMessage.type">{{ inputMessage.text }}</pre>
 
       <ul v-if="sources.length" class="sources">
-        <li v-for="s in sources" :key="s.id">
+        <li v-for="s in orderedSources" :key="s.id">
           <span>{{ s.name }}</span>
-          <small>{{ lineCountBySource[s.id] ?? 0 }} 文</small>
+          <small>{{ s.blocks.length }} ブロック</small>
           <button class="icon" title="削除" @click="removeSource(s.id)">
             ✕
           </button>
         </li>
         <li class="sources-foot">
-          <small>合計 {{ lines.length }} 文 / {{ groups.length }} シーン</small>
+          <small>
+            合計 {{ lines.length }} ブロック / {{ groups.length }} シーン
+            <template v-if="totalPages"> / 全{{ totalPages }}ページ</template>
+            <span v-if="missing.length" class="missing">（未取り込み: {{ missing.join(', ') }}ページ）</span>
+          </small>
           <button class="btn ghost small" @click="clearAll">
             すべて消す
           </button>
@@ -291,39 +329,27 @@ const speakingPart = player.speakingPart
     <main v-if="lines.length" class="main">
       <section class="now" :class="{ playing }">
         <div class="now-meta">
-          <span class="scene-name">{{ currentScene }}</span>
+          <span class="scene-name">{{ current?.sceneName }}</span>
           <span class="pos">{{ index + 1 }} / {{ lines.length }}</span>
         </div>
         <template v-if="current">
-          <p v-if="current.kind === 'direction'" class="speaker">
+          <p v-if="current.kind === 'stageDirection'" class="speaker">
             ト書き
           </p>
-          <p v-else-if="current.speaker" class="speaker" :class="{ speaking: speakingPart === 'speaker' }">
-            {{ current.speaker }}
+          <p v-else class="speaker" :class="{ speaking: speakingPart === 'speaker' }">
+            {{ current.speaker ?? '（話者不明）' }}
           </p>
-          <p class="text" :class="{ speaking: speakingPart === 'text', direction: current.kind === 'direction' }" lang="it">
-            {{ current.text }}
-          </p>
-          <p
-            v-if="current.translation"
-            class="translation"
-            :class="{ hidden: !ui.showTranslation, speaking: speakingPart === 'translation' }"
-            :title="ui.showTranslation ? 'タップで隠す' : 'タップで表示'"
-            @click="ui.showTranslation = !ui.showTranslation"
-          >
-            {{ current.translation }}
-          </p>
-          <p v-if="current.note && ui.showTranslation" class="note">
-            {{ current.note }}
+          <p class="text" :class="{ speaking: speakingPart === 'content', direction: current.kind === 'stageDirection' }" :lang="settings.lang">
+            {{ current.content }}
           </p>
         </template>
       </section>
 
       <section class="scenes">
-        <div v-for="g in groups" :key="g.name" class="scene" :class="{ active: g.name === currentScene }">
+        <div v-for="g in groups" :key="g.key" class="scene" :class="{ active: g.key === current?.group }">
           <div class="scene-head">
             <h2>{{ g.name }}</h2>
-            <small>{{ g.lines.length }} 文</small>
+            <small>{{ g.lines.length }}</small>
             <button class="btn small" @click="play(g.start)">
               ▶ ここから
             </button>
@@ -333,12 +359,11 @@ const speakingPart = player.speakingPart
               v-for="(l, i) in g.lines"
               :key="l.id"
               :ref="setLineEl(l.id)"
-              :class="{ current: g.start + i === index, direction: l.kind === 'direction' }"
+              :class="{ current: g.start + i === index, direction: l.kind === 'stageDirection' }"
               @click="play(g.start + i)"
             >
-              <span v-if="l.speaker" class="li-speaker">{{ l.speaker }}</span>
-              <span class="li-text" lang="it">{{ l.text }}</span>
-              <span v-if="l.translation && ui.showTranslation" class="li-trans">{{ l.translation }}</span>
+              <span v-if="l.kind === 'dialogue'" class="li-speaker">{{ l.speaker }}</span>
+              <span class="li-text" :lang="settings.lang">{{ l.content }}</span>
             </li>
           </ol>
         </div>
@@ -357,19 +382,25 @@ const speakingPart = player.speakingPart
               role="radio"
               :aria-checked="settings.rate === r"
               :class="{ on: settings.rate === r }"
-              @click.prevent="settings.rate = r"
+              @click="settings.rate = r"
             >
               {{ r }}
             </button>
           </div>
         </div>
         <label>
-          <span>文の間 <b>{{ (settings.pauseMs / 1000).toFixed(1) }}秒</b></span>
+          <span>ブロックの間 <b>{{ (settings.pauseMs / 1000).toFixed(1) }}秒</b></span>
           <input v-model.number="settings.pauseMs" type="range" min="0" max="5000" step="100">
         </label>
         <label>
-          <span>各文の繰り返し <b>{{ settings.repeat }}回</b></span>
+          <span>各ブロックの繰り返し <b>{{ settings.repeat }}回</b></span>
           <input v-model.number="settings.repeat" type="range" min="1" max="5" step="1">
+        </label>
+        <label>
+          <span>台本の言語</span>
+          <select v-model="settings.lang">
+            <option v-for="l in LANGS" :key="l.value" :value="l.value">{{ l.label }}</option>
+          </select>
         </label>
         <label>
           <span>セリフの声</span>
@@ -384,14 +415,12 @@ const speakingPart = player.speakingPart
           <span>ト書き・話者名の声</span>
           <select v-model="settings.narratorVoiceURI">
             <option value="">自動（セリフと別の声）</option>
-            <option v-for="v in narratorVoices" :key="v.voiceURI" :value="v.voiceURI">
+            <option v-for="v in langVoices" :key="v.voiceURI" :value="v.voiceURI">
               {{ v.name }} ({{ v.lang }})
             </option>
           </select>
         </label>
         <label class="check"><input v-model="settings.readSpeaker" type="checkbox"> セリフの前に話者名を読み上げる</label>
-        <label class="check"><input v-model="settings.readTranslation" type="checkbox"> 訳も読み上げる</label>
-        <label class="check"><input v-model="ui.showTranslation" type="checkbox"> 訳を表示</label>
         <label>
           <span>画面の消灯</span>
           <select v-model="ui.wakeMode" :disabled="!wake.supported">
@@ -399,6 +428,9 @@ const speakingPart = player.speakingPart
           </select>
         </label>
         <label class="check"><input v-model="ui.background" type="checkbox"> バックグラウンド再生（ロック画面から操作）</label>
+        <p v-if="!langVoices.length" class="warn small-note">
+          この端末には{{ LANGS.find(l => l.value === settings.lang)?.label }}の声が入っていません。OS の設定で音声を追加してください。
+        </p>
       </div>
 
       <div class="bar">
@@ -418,7 +450,7 @@ const speakingPart = player.speakingPart
           🔁 <span>ループ</span>
         </button>
         <button class="toggle on rate" title="読み上げの速さ（タップで切り替え）" @click="cycleRate">
-          {{ rateLabel(settings.rate) }}
+          {{ settings.rate }}×
         </button>
 
         <div class="transport">
@@ -496,6 +528,10 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .btn.small { padding: 4px 10px; font-size: .85rem; }
 
 .warn, .error { color: var(--red); white-space: pre-wrap; }
+.info { color: var(--green); white-space: pre-wrap; }
+pre.info, pre.error { font-family: inherit; font-size: .88rem; margin: 10px 0 0; }
+.missing { color: var(--red); }
+.small-note { font-size: .82rem; margin: 0; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: var(--shadow); margin-bottom: 16px; }
 .hint { margin: 0 0 10px; color: var(--muted); font-size: .9rem; }
 .input textarea { width: 100%; border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: var(--bg); font-family: ui-monospace, monospace; font-size: .85rem; resize: vertical; }
@@ -513,10 +549,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .scene-name { color: var(--green); font-weight: 600; }
 .speaker { margin: 8px 0 0; font-size: .85rem; color: var(--muted); }
 .text { font-size: clamp(1.35rem, 4.5vw, 2rem); font-weight: 600; line-height: 1.35; margin: 6px 0 8px; overflow-wrap: anywhere; }
-.translation { margin: 0; color: var(--muted); font-size: 1.05rem; cursor: pointer; transition: filter .2s; }
-.translation.hidden { filter: blur(6px); user-select: none; }
 .speaking { color: var(--green); }
-.note { margin: 8px 0 0; font-size: .85rem; color: var(--muted); border-left: 3px solid var(--line); padding-left: 10px; white-space: pre-wrap; }
 
 .scene { margin-bottom: 22px; }
 .scene-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
@@ -534,7 +567,6 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .text.direction { font-weight: 500; font-size: clamp(1.1rem, 3.6vw, 1.5rem); }
 .toggle.rate { min-width: 52px; font-variant-numeric: tabular-nums; }
 .settings .seg { width: fit-content; }
-.li-trans { font-size: .85rem; color: var(--muted); }
 
 .controls { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(12px); border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
 .bar, .settings { max-width: 860px; margin: 0 auto; }

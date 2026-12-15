@@ -1,181 +1,173 @@
 /**
- * 投下された JSON（形はスキルの出力に合わせて柔軟に受ける）を
- * 読み上げ用の行（Line）の配列に正規化する。
+ * Gemini のスキル「Playscript PDF to JSON」が出力する JSON を読む。
  *
- * 受け付ける形の例:
- *   - [{ "scene": "Al bar", "italian": "Un caffè, per favore.", "japanese": "コーヒーをください" }, ...]
- *   - { "scene": "Al bar", "lines": [{ "text": "...", "translation": "..." }] }
- *   - { "scenes": [{ "scene": "...", "dialogue": [...] }] }
- *   - ["Ciao!", "Come stai?"]
+ *   interface Block {
+ *     scene?: string                          // シーン名。なければキーごと省略
+ *     kind: 'dialogue' | 'stageDirection'     // セリフ / ト書き
+ *     content: string
+ *     speaker?: string                        // dialogue のときだけ
+ *   }
+ *   type OutputJson = Block[]
  *
- * ト書き（kind: 'direction'）とみなすもの:
- *   - type / kind / speaker などが "direction" "narration" "ト書き" "didascalia" など
- *   - "direction" "stage_direction" "didascalia" などのキーに文が入っている
- *   - 話者がなく、文全体が（ ）や [ ] で囲まれている
- * キー名が違う場合は下の *_KEYS に足せば拾える。
+ * 出力は 10 ページ単位で、本文に「処理範囲: 1-10ページ / 全42ページ」が付く。
  */
 
-export interface Line {
-  id: string
-  sourceId: string
-  scene: string | null
-  /** dialogue = セリフ / direction = ト書き */
-  kind: 'dialogue' | 'direction'
-  text: string
-  translation?: string
+export type Kind = 'dialogue' | 'stageDirection'
+
+export interface Block {
+  /** JSON に書かれていたシーン名（なければ undefined） */
+  scene?: string
+  kind: Kind
   speaker?: string
-  lang?: string
-  note?: string
+  content: string
 }
 
-const TEXT_KEYS = ['italian', 'it', 'text', 'sentence', 'phrase', 'utterance', 'speech', 'line', 'content', 'original', 'source']
-const TRANS_KEYS = ['japanese', 'ja', 'jp', 'translation', 'translated', 'meaning', 'target']
-const SPEAKER_KEYS = ['speaker', 'role', 'character', 'who', 'person']
-const NOTE_KEYS = ['note', 'notes', 'explanation', 'comment', 'hint', 'grammar']
-const DIRECTION_TEXT_KEYS = ['direction', 'stage_direction', 'stageDirection', 'didascalia', 'narration', 'action', 'togaki']
-const KIND_KEYS = ['type', 'kind', 'category']
-const DIRECTION_WORDS = new Set(['direction', 'directions', 'stage', 'stage_direction', 'stagedirection', 'stage direction', 'narration', 'narrator', 'description', 'action', 'didascalia', 'narratore', 'narratrice', 'ト書き', 'とがき', 'ナレーション', 'ナレーター', '地の文'])
-const isDirectionWord = (s?: string) => !!s && DIRECTION_WORDS.has(s.trim().toLowerCase())
-const isBracketed = (s: string) => /^\s*[(（\[［【].*[)）\]］】]\s*$/s.test(s)
-const LANG_KEYS = ['lang', 'language', 'locale']
-const SCENE_KEYS = ['scene', 'sceneName', 'scene_name', 'sceneTitle', 'scene_title']
-const SCENE_TITLE_KEYS = [...SCENE_KEYS, 'title', 'name']
-const LIST_KEYS = ['lines', 'items', 'sentences', 'phrases', 'dialogue', 'dialog', 'conversation', 'conversations', 'script', 'examples', 'entries', 'data', 'scenes']
-
-type Obj = Record<string, unknown>
-
-const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
-
-function pickString(o: Obj, keys: string[]): string | undefined {
-  for (const k of keys) {
-    const v = o[k]
-    if (typeof v === 'string' && v.trim()) return v.trim()
-    if (typeof v === 'number') return String(v)
-  }
-  return undefined
+export interface PageRange {
+  from: number
+  to: number
+  total?: number
 }
 
-function sceneOf(o: Obj): string | undefined {
-  return pickString(o, SCENE_KEYS)
+export interface ParseResult {
+  blocks: Block[]
+  /** スキーマに合わず読み飛ばしたブロック数 */
+  skipped: number
+  pages?: PageRange
 }
 
-export function normalize(input: unknown, sourceId: string): Line[] {
-  const out: Line[] = []
-  let n = 0
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
 
-  const push = (partial: Omit<Line, 'id' | 'sourceId'>) => {
-    out.push({ id: `${sourceId}:${n++}`, sourceId, ...partial })
+export function toBlock(v: unknown): Block | null {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null
+  const o = v as Record<string, unknown>
+  const content = str(o.content)
+  if (!content) return null
+  const speaker = str(o.speaker)
+  // kind が抜けていても、話者があればセリフとみなす
+  const kind: Kind | undefined = o.kind === 'dialogue' || o.kind === 'stageDirection'
+    ? o.kind
+    : (speaker ? 'dialogue' : undefined)
+  if (!kind) return null
+  return {
+    scene: str(o.scene),
+    kind,
+    speaker: kind === 'dialogue' ? speaker : undefined,
+    content,
   }
+}
 
-  const walk = (node: unknown, scene: string | null) => {
-    if (typeof node === 'string') {
-      const t = node.trim()
-      if (t) push({ scene, kind: isBracketed(t) ? 'direction' : 'dialogue', text: t })
-      return
+/** テキストの中から JSON 配列/オブジェクトを括弧の対応で切り出す（パースできないものは捨てる） */
+function scanJsonValues(s: string): unknown[] {
+  const out: unknown[] = []
+  let depth = 0
+  let start = -1
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === '\\') esc = true
+      else if (c === '"') inStr = false
+      continue
     }
-    if (Array.isArray(node)) {
-      for (const child of node) walk(child, scene)
-      return
+    if (c === '"' && depth > 0) inStr = true
+    else if (c === '{' || c === '[') {
+      if (depth === 0) start = i
+      depth++
     }
-    if (!isObj(node)) return
-
-    // scene がオブジェクトで、その中に行が入っているパターン
-    if (isObj(node.scene)) {
-      walk(node.scene, scene)
-      return
-    }
-
-    const directionText = pickString(node, DIRECTION_TEXT_KEYS)
-    const text = pickString(node, TEXT_KEYS) ?? directionText
-    const listKey = LIST_KEYS.find(k => Array.isArray(node[k]))
-
-    // 子に行リストを持つ → シーン（またはコンテナ）
-    if (listKey && !text) {
-      const ownScene = listKey === 'scenes' ? sceneOf(node) : pickString(node, SCENE_TITLE_KEYS)
-      walk(node[listKey], ownScene ?? scene)
-      return
-    }
-
-    if (text) {
-      let speaker = pickString(node, SPEAKER_KEYS)
-      const direction = isDirectionWord(pickString(node, KIND_KEYS))
-        || isDirectionWord(speaker)
-        || (text === directionText && !pickString(node, TEXT_KEYS))
-        || (!speaker && isBracketed(text))
-      if (direction && isDirectionWord(speaker)) speaker = undefined
-      push({
-        scene: sceneOf(node) ?? scene,
-        kind: direction ? 'direction' : 'dialogue',
-        text,
-        translation: pickString(node, TRANS_KEYS),
-        speaker,
-        lang: pickString(node, LANG_KEYS),
-        note: pickString(node, NOTE_KEYS),
-      })
-      return
-    }
-
-    // 知らない形: 配列/オブジェクトの値を全部たどる
-    const ownScene = sceneOf(node) ?? scene
-    for (const v of Object.values(node)) {
-      if (typeof v === 'object' && v !== null) walk(v, ownScene)
+    else if ((c === '}' || c === ']') && depth > 0) {
+      depth--
+      if (depth === 0) {
+        try {
+          out.push(JSON.parse(s.slice(start, i + 1)))
+        }
+        catch {}
+      }
     }
   }
-
-  walk(input, null)
   return out
 }
 
-/**
- * 貼り付けテキストから JSON を取り出す。
- * - 1つの JSON
- * - ```json フェンス付き
- * - 複数の JSON をそのまま連結 / 改行区切り（JSONL）
- * のどれでも受ける。
- */
-export function parseManyJson(raw: string): unknown[] {
-  // コードフェンスの記号だけ消して、中身もフェンス外もまとめて読む
-  const chunks = [raw.replace(/```[a-z]*\s*$/gim, '\n')]
-  const results: unknown[] = []
+const PAGE_RE = /処理範囲\s*[:：]?\s*(\d+)\s*[-‐–—〜~～ー]\s*(\d+)\s*ページ(?:\s*[/／]\s*全\s*(\d+)\s*ページ)?/
 
-  for (const chunk of chunks) {
-    const s = chunk.trim()
-    if (!s) continue
+/**
+ * 貼り付けたテキスト（Gemini の返答をまるごと貼ってもよい）か JSON ファイルの中身を読む。
+ * ```json のコードブロックがあればその中だけを読む。複数あれば全部つなげる。
+ */
+export function parseInput(raw: string): ParseResult {
+  const fenced = [...raw.matchAll(/```(?:json)?[^\S\n]*\n([\s\S]*?)```/gi)].map(m => m[1] ?? '')
+  const values: unknown[] = []
+  for (const chunk of fenced.length ? fenced : [raw]) {
+    const t = chunk.trim()
     try {
-      results.push(JSON.parse(s))
-      continue
+      values.push(JSON.parse(t))
     }
     catch {
-      // 連結された JSON を括弧の深さで切り出す
+      values.push(...scanJsonValues(t))
     }
-    let depth = 0
-    let start = -1
-    let inStr = false
-    let esc = false
-    for (let i = 0; i < s.length; i++) {
-      const c = s[i]
-      if (inStr) {
-        if (esc) esc = false
-        else if (c === '\\') esc = true
-        else if (c === '"') inStr = false
-        continue
-      }
-      if (c === '"') inStr = true
-      else if (c === '{' || c === '[') {
-        if (depth === 0) start = i
-        depth++
-      }
-      else if (c === '}' || c === ']') {
-        depth--
-        if (depth === 0 && start >= 0) {
-          results.push(JSON.parse(s.slice(start, i + 1)))
-          start = -1
-        }
-      }
-    }
-    if (depth !== 0) throw new Error('JSON の括弧が閉じていません')
   }
+  if (!values.length) throw new Error('JSON が見つかりませんでした')
 
-  if (!results.length) throw new Error('JSON が見つかりません')
-  return results
+  const items = values.flatMap(v => (Array.isArray(v) ? v : [v]))
+  const blocks: Block[] = []
+  let skipped = 0
+  for (const it of items) {
+    const b = toBlock(it)
+    if (b) blocks.push(b)
+    else skipped++
+  }
+  if (!blocks.length) throw new Error('セリフ・ト書きのブロックが見つかりませんでした（kind と content が必要です）')
+
+  const m = raw.match(PAGE_RE)
+  const pages = m ? { from: Number(m[1]), to: Number(m[2]), total: m[3] ? Number(m[3]) : undefined } : undefined
+  return { blocks, skipped, pages }
+}
+
+/** 取り込んだページ範囲から、抜けているページ範囲を出す */
+export function missingPages(ranges: PageRange[]): string[] {
+  if (!ranges.length) return []
+  const total = Math.max(...ranges.map(r => r.total ?? 0), ...ranges.map(r => r.to))
+  const sorted = [...ranges].sort((a, b) => a.from - b.from)
+  const gaps: string[] = []
+  let next = 1
+  for (const r of sorted) {
+    if (r.from > next) gaps.push(r.from - 1 === next ? `${next}` : `${next}-${r.from - 1}`)
+    next = Math.max(next, r.to + 1)
+  }
+  if (next <= total) gaps.push(next === total ? `${total}` : `${next}-${total}`)
+  return gaps
+}
+
+/**
+ * 長いセリフは Chrome などで途中で切れることがあるので、文の切れ目で分けて読む。
+ */
+export function splitForSpeech(text: string, max = 180): string[] {
+  const sentences = (text.match(/[^.!?。！？…]+(?:[.!?。！？…]+["'”’」』)]*|$)/g) ?? [text])
+    .map(s => s.trim())
+    .filter(Boolean)
+  const pieces: string[] = []
+  for (const s of sentences) {
+    if (s.length <= max) {
+      pieces.push(s)
+      continue
+    }
+    // それでも長い文は読点・カンマで分ける
+    let buf = ''
+    for (const part of s.split(/(?<=[,;:、，；：])\s*/)) {
+      if (buf && (buf + part).length > max) {
+        pieces.push(buf)
+        buf = ''
+      }
+      buf += (buf ? ' ' : '') + part
+    }
+    if (buf) pieces.push(buf)
+  }
+  // 短い断片は前とつなげる（細切れだと間が不自然になる）
+  return pieces.reduce<string[]>((acc, s) => {
+    const last = acc[acc.length - 1]
+    if (last !== undefined && (last + s).length <= max && (last.length < 40 || s.length < 12)) acc[acc.length - 1] = `${last} ${s}`
+    else acc.push(s)
+    return acc
+  }, [])
 }

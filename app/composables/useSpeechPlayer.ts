@@ -1,6 +1,17 @@
-import type { Line } from '~/utils/normalize'
+import type { Block } from '~/utils/normalize'
+import { splitForSpeech } from '~/utils/normalize'
 
 export type PlayRange = 'line' | 'scene' | 'all'
+
+/** 再生用のブロック（全 JSON をつなげた後のもの） */
+export interface PlayLine extends Block {
+  id: string
+  sourceId: string
+  /** 何番目のシーンか（同じ名前のシーンが離れて出てきても別扱い） */
+  group: number
+  /** 表示用のシーン名（scene がないブロックは直前のシーンを引き継ぐ） */
+  sceneName: string
+}
 
 export interface PlayerSettings {
   rate: number
@@ -8,13 +19,14 @@ export interface PlayerSettings {
   repeat: number
   range: PlayRange
   loop: boolean
+  /** 台本の言語 */
+  lang: string
+  /** セリフの声 */
   voiceURI: string
   /** ト書きと話者名を読む声（固定） */
   narratorVoiceURI: string
   /** セリフの前に話者名を読む */
   readSpeaker: boolean
-  readTranslation: boolean
-  defaultLang: string
 }
 
 export const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
@@ -24,9 +36,7 @@ export function snapRate(r: number) {
   return RATES.reduce((a, b) => (Math.abs(b - r) < Math.abs(a - r) ? b : a))
 }
 
-const hasJapanese = (s: string) => /[\u3040-\u30ff\u3400-\u9fff]/.test(s)
-
-type Role = 'dialogue' | 'narrator' | 'translation'
+type Role = 'dialogue' | 'narrator'
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
@@ -43,16 +53,20 @@ export function useVoices() {
   return voices
 }
 
+export const voicesForLang = (voices: SpeechSynthesisVoice[], lang: string) => {
+  const base = lang.slice(0, 2).toLowerCase()
+  return voices.filter(v => v.lang.toLowerCase().replace('_', '-').startsWith(base))
+}
+
 /** 言語に合う声のうち、なるべく品質の良さそうなものを選ぶ */
 export function pickVoice(voices: SpeechSynthesisVoice[], lang: string, preferredURI?: string, avoid?: SpeechSynthesisVoice) {
-  const base = lang.slice(0, 2).toLowerCase()
-  let cands = voices.filter(v => v.lang.toLowerCase().replace('_', '-').startsWith(base))
-  // 別の声があるならそちらを選ぶ（ト書きをセリフと聞き分けられるように）
-  if (avoid && cands.length > 1) cands = cands.filter(v => v.voiceURI !== avoid.voiceURI)
+  let cands = voicesForLang(voices, lang)
   if (preferredURI) {
     const hit = cands.find(v => v.voiceURI === preferredURI)
     if (hit) return hit
   }
+  // 別の声があるならそちらを選ぶ（ト書きをセリフと聞き分けられるように）
+  if (avoid && cands.length > 1) cands = cands.filter(v => v.voiceURI !== avoid.voiceURI)
   const score = (v: SpeechSynthesisVoice) =>
     (/premium|enhanced|natural|neural/i.test(v.name) ? 4 : 0)
     + (/google/i.test(v.name) ? 2 : 0)
@@ -61,16 +75,16 @@ export function pickVoice(voices: SpeechSynthesisVoice[], lang: string, preferre
 }
 
 export function useSpeechPlayer(opts: {
-  lines: Ref<Line[]>
+  lines: Ref<PlayLine[]>
   settings: Ref<PlayerSettings>
   voices: Ref<SpeechSynthesisVoice[]>
-  onLineStart?: (line: Line) => void
+  onLineStart?: (line: PlayLine) => void
 }) {
   const { lines, settings, voices } = opts
   const playing = ref(false)
   const index = ref(0)
-  /** いま読んでいる部分 */
-  const speakingPart = ref<'speaker' | 'text' | 'translation' | null>(null)
+  /** いま読んでいる部分（話者名 / 本文） */
+  const speakingPart = ref<'speaker' | 'content' | null>(null)
 
   let runId = 0
   // Chrome は参照が切れた utterance の onend を落とすことがあるので保持しておく
@@ -78,22 +92,21 @@ export function useSpeechPlayer(opts: {
 
   const current = computed(() => lines.value[index.value])
 
-  function voiceFor(role: Role, lang: string) {
+  function voiceFor(role: Role) {
     const s = settings.value
-    if (role === 'translation') return pickVoice(voices.value, lang)
-    const dialogueVoice = pickVoice(voices.value, lang, s.voiceURI)
+    const dialogueVoice = pickVoice(voices.value, s.lang, s.voiceURI)
     if (role === 'dialogue') return dialogueVoice
-    return pickVoice(voices.value, lang, s.narratorVoiceURI, dialogueVoice)
+    return pickVoice(voices.value, s.lang, s.narratorVoiceURI, dialogueVoice)
   }
 
-  function speak(text: string, lang: string, role: Role, id: number): Promise<void> {
+  function speakOne(text: string, role: Role, id: number): Promise<void> {
     return new Promise((resolve) => {
       if (id !== runId) return resolve()
       const u = new SpeechSynthesisUtterance(text)
-      u.lang = lang
+      u.lang = settings.value.lang
       u.rate = settings.value.rate
-      const voice = voiceFor(role, lang)
       try {
+        const voice = voiceFor(role)
         if (voice) u.voice = voice
       }
       catch {
@@ -115,12 +128,19 @@ export function useSpeechPlayer(opts: {
     })
   }
 
+  async function speak(text: string, role: Role, id: number) {
+    for (const piece of splitForSpeech(text)) {
+      if (id !== runId) return
+      await speakOne(piece, role, id)
+    }
+  }
+
   function sceneBounds(i: number): [number, number] {
-    const scene = lines.value[i]?.scene ?? null
+    const g = lines.value[i]?.group
     let s = i
     let e = i
-    while (s > 0 && (lines.value[s - 1]?.scene ?? null) === scene) s--
-    while (e < lines.value.length - 1 && (lines.value[e + 1]?.scene ?? null) === scene) e++
+    while (s > 0 && lines.value[s - 1]?.group === g) s--
+    while (e < lines.value.length - 1 && lines.value[e + 1]?.group === g) e++
     return [s, e]
   }
 
@@ -131,43 +151,40 @@ export function useSpeechPlayer(opts: {
     return [0, lines.value.length - 1]
   }
 
-  /** 範囲とループ設定に従った次の位置。終わりなら null */
-  function nextIndex(i: number): number | null {
-    const [s, e] = rangeBounds(i)
-    if (i < e) return i + 1
-    return settings.value.loop ? s : null
-  }
-
   async function run(id: number) {
+    // 同じ話者が続くとき（セリフ → ト書き → 同じ人のセリフ など）は名前を繰り返さない
+    let lastSpeaker: string | undefined
     while (id === runId) {
       const line = lines.value[index.value]
       if (!line) break
       opts.onLineStart?.(line)
-      const lang = line.lang || settings.value.defaultLang
-      // ト書き・話者名は日本語で書かれていることもあるので、そのときは日本語で読む
-      const narrLang = (t: string) => (hasJapanese(t) ? 'ja-JP' : lang)
-      if (line.kind === 'dialogue' && line.speaker && settings.value.readSpeaker) {
-        speakingPart.value = 'speaker'
-        await speak(line.speaker, narrLang(line.speaker), 'narrator', id)
-        if (id !== runId) return
-        await sleep(250)
+
+      if (line.kind === 'dialogue') {
+        if (line.speaker && settings.value.readSpeaker && line.speaker !== lastSpeaker) {
+          speakingPart.value = 'speaker'
+          await speakOne(line.speaker, 'narrator', id)
+          if (id !== runId) return
+          await sleep(200)
+        }
+        lastSpeaker = line.speaker
       }
       for (let r = 0; r < settings.value.repeat && id === runId; r++) {
         if (r > 0) await sleep(settings.value.pauseMs)
-        speakingPart.value = 'text'
-        if (line.kind === 'direction') await speak(line.text, narrLang(line.text), 'narrator', id)
-        else await speak(line.text, lang, 'dialogue', id)
-      }
-      if (id !== runId) return
-      if (settings.value.readTranslation && line.translation) {
-        await sleep(Math.min(settings.value.pauseMs, 600))
-        speakingPart.value = 'translation'
-        await speak(line.translation, 'ja-JP', 'translation', id)
+        speakingPart.value = 'content'
+        await speak(line.content, line.kind === 'stageDirection' ? 'narrator' : 'dialogue', id)
       }
       speakingPart.value = null
       if (id !== runId) return
-      const n = nextIndex(index.value)
-      if (n === null) break
+
+      // 範囲とループ設定に従って次へ
+      const [s, e] = rangeBounds(index.value)
+      let n: number
+      if (index.value < e) n = index.value + 1
+      else if (settings.value.loop) {
+        n = s
+        lastSpeaker = undefined
+      }
+      else break
       await sleep(settings.value.pauseMs)
       if (id !== runId) return
       index.value = n
@@ -202,10 +219,6 @@ export function useSpeechPlayer(opts: {
     currentUtterance = null
   }
 
-  function toggle() {
-    playing.value ? stop() : play()
-  }
-
   function step(delta: number) {
     if (!lines.value.length) return
     const n = Math.min(Math.max(index.value + delta, 0), lines.value.length - 1)
@@ -229,9 +242,7 @@ export function useSpeechPlayer(opts: {
     speakingPart,
     play,
     stop,
-    toggle,
     next: () => step(1),
     prev: () => step(-1),
-    sceneBounds,
   }
 }
