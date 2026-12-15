@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Block, PageRange } from '~/utils/normalize'
-import { RATES, snapRate, voicesForLang } from '~/composables/useSpeechPlayer'
+import { RATES, snapRate } from '~/composables/useSpeechPlayer'
 import type { PlayerSettings, PlayLine, PlayRange } from '~/composables/useSpeechPlayer'
 
 /** 1回の投下（Gemini の 10 ページ分の出力 1 つ、または JSON ファイル 1 つ） */
@@ -19,27 +19,14 @@ if (sources.value.some(s => !Array.isArray(s.blocks))) sources.value = sources.v
 const settings = usePersisted<PlayerSettings>('italiaaan:settings', {
   rate: 1,
   pauseMs: 800,
-  repeat: 1,
   range: 'scene',
   loop: true,
-  lang: 'it-IT',
-  voiceURI: '',
-  narratorVoiceURI: '',
   readSpeaker: false,
 })
 const ui = usePersisted('italiaaan:ui', {
   wakeMode: 'always' as 'always' | 'playing' | 'off',
   background: true,
 })
-
-const LANGS = [
-  { value: 'it-IT', label: 'イタリア語' },
-  { value: 'ja-JP', label: '日本語' },
-  { value: 'en-US', label: '英語' },
-  { value: 'fr-FR', label: 'フランス語' },
-  { value: 'de-DE', label: 'ドイツ語' },
-  { value: 'es-ES', label: 'スペイン語' },
-]
 
 // ---- データ: 全 JSON を1つの配列にして scene でまとめる ----
 const NO_SCENE = '（シーンなし）'
@@ -80,10 +67,10 @@ const groups = computed(() => {
   return gs
 })
 
-const missing = computed(() => {
-  const ranges = sources.value.flatMap(s => (s.pages ? [s.pages] : []))
-  return missingPages(ranges)
-})
+// ページ範囲の分からない投下が混ざっているときは、抜けを正しく出せないので出さない
+const missing = computed(() =>
+  sources.value.every(s => s.pages) ? missingPages(sources.value.map(s => s.pages!)) : [],
+)
 const totalPages = computed(() => Math.max(0, ...sources.value.map(s => s.pages?.total ?? 0)) || undefined)
 
 // ---- 入力 ----
@@ -102,7 +89,7 @@ function addSource(fallbackName: string, text: string): string {
   sources.value = replaced ? sources.value.map(s => (s === replaced ? src : s)) : [...sources.value, src]
   const notes = [`${name}: ${blocks.length} ブロックを${replaced ? '置き換えました' : '追加しました'}`]
   if (skipped) notes.push(`形式が合わない ${skipped} 件を読み飛ばしました`)
-  if (!pages) notes.push('「処理範囲」が見つからないので、追加した順に並べます')
+  if (!pages && sources.value.some(s => s.pages)) notes.push('ページ範囲が分からないので、ページの分かるものの後ろに並べます')
   return notes.join('。')
 }
 
@@ -167,7 +154,6 @@ function cycleRate() {
   const i = RATES.indexOf(settings.value.rate as typeof RATES[number])
   settings.value.rate = RATES[(i + 1) % RATES.length]!
 }
-const langVoices = computed(() => voicesForLang(voices.value, settings.value.lang))
 
 const lineEls = new Map<string, HTMLElement>()
 const setLineEl = (id: string) => (el: unknown) => {
@@ -254,6 +240,8 @@ const playing = player.playing
 const index = player.index
 const current = player.current
 const speakingPart = player.speakingPart
+const cast = player.cast
+const speakers = player.speakers
 </script>
 
 <template>
@@ -287,10 +275,10 @@ const speakingPart = player.speakingPart
 
     <section v-if="showInput || !sources.length" class="panel input">
       <p class="hint">
-        Gemini の「Playscript PDF to JSON」の出力を貼り付けるか、JSON ファイルをドロップしてください。返答をまるごと貼っても <code>```json</code> の中だけを読みます。
-        「処理範囲: 1-10ページ」の行があればページ順に並べ、同じ範囲を貼り直すと置き換えます。
+        Gemini の「Playscript PDF to JSON」が出力した JSON の中身（<code>[ … ]</code>）を貼り付けるか、JSON ファイルをドロップしてください。追加した順に後ろへつなげます。
+        Gemini の返答をまるごと貼った場合は JSON の部分だけを読み、「処理範囲: 1-10ページ」からページ順に並べます（同じ範囲を貼り直すと置き換え）。
       </p>
-      <textarea v-model="pasteText" rows="8" placeholder="処理範囲: 1-10ページ / 全42ページ&#10;```json&#10;[{ &quot;scene&quot;: &quot;Atto primo&quot;, &quot;kind&quot;: &quot;stageDirection&quot;, &quot;content&quot;: &quot;...&quot; }, ...]&#10;```" />
+      <textarea v-model="pasteText" rows="8" placeholder="[&#10;  { &quot;scene&quot;: &quot;第1場&quot;, &quot;kind&quot;: &quot;stageDirection&quot;, &quot;content&quot;: &quot;…&quot; },&#10;  { &quot;scene&quot;: &quot;第1場&quot;, &quot;kind&quot;: &quot;dialogue&quot;, &quot;speaker&quot;: &quot;…&quot;, &quot;content&quot;: &quot;…&quot; }&#10;]" />
       <div class="row">
         <button class="btn primary" :disabled="!pasteText.trim()" @click="addPasted">
           追加
@@ -339,7 +327,7 @@ const speakingPart = player.speakingPart
           <p v-else class="speaker" :class="{ speaking: speakingPart === 'speaker' }">
             {{ current.speaker ?? '（話者不明）' }}
           </p>
-          <p class="text" :class="{ speaking: speakingPart === 'content', direction: current.kind === 'stageDirection' }" :lang="settings.lang">
+          <p class="text" :class="{ speaking: speakingPart === 'content', direction: current.kind === 'stageDirection' }" lang="ja">
             {{ current.content }}
           </p>
         </template>
@@ -363,7 +351,7 @@ const speakingPart = player.speakingPart
               @click="play(g.start + i)"
             >
               <span v-if="l.kind === 'dialogue'" class="li-speaker">{{ l.speaker }}</span>
-              <span class="li-text" :lang="settings.lang">{{ l.content }}</span>
+              <span class="li-text" lang="ja">{{ l.content }}</span>
             </li>
           </ol>
         </div>
@@ -392,34 +380,15 @@ const speakingPart = player.speakingPart
           <span>ブロックの間 <b>{{ (settings.pauseMs / 1000).toFixed(1) }}秒</b></span>
           <input v-model.number="settings.pauseMs" type="range" min="0" max="5000" step="100">
         </label>
-        <label>
-          <span>各ブロックの繰り返し <b>{{ settings.repeat }}回</b></span>
-          <input v-model.number="settings.repeat" type="range" min="1" max="5" step="1">
-        </label>
-        <label>
-          <span>台本の言語</span>
-          <select v-model="settings.lang">
-            <option v-for="l in LANGS" :key="l.value" :value="l.value">{{ l.label }}</option>
-          </select>
-        </label>
-        <label>
-          <span>セリフの声</span>
-          <select v-model="settings.voiceURI">
-            <option value="">自動</option>
-            <option v-for="v in langVoices" :key="v.voiceURI" :value="v.voiceURI">
-              {{ v.name }} ({{ v.lang }})
-            </option>
-          </select>
-        </label>
-        <label>
-          <span>ト書き・話者名の声</span>
-          <select v-model="settings.narratorVoiceURI">
-            <option value="">自動（セリフと別の声）</option>
-            <option v-for="v in langVoices" :key="v.voiceURI" :value="v.voiceURI">
-              {{ v.name }} ({{ v.lang }})
-            </option>
-          </select>
-        </label>
+        <div class="field cast">
+          <span>声の割り振り<small v-if="speakers.length">（{{ cast.distributed ? '登場人物ごと' : `声が足りないので登場人物は全員同じ声・${speakers.length}人` }}）</small></span>
+          <ul>
+            <li><b>ト書き・話者名</b>{{ cast.narrator?.name ?? '—' }}</li>
+            <li v-for="sp in speakers" :key="sp">
+              <b>{{ sp }}</b>{{ cast.bySpeaker.get(sp)?.name ?? '—' }}
+            </li>
+          </ul>
+        </div>
         <label class="check"><input v-model="settings.readSpeaker" type="checkbox"> セリフの前に話者名を読み上げる</label>
         <label>
           <span>画面の消灯</span>
@@ -428,8 +397,8 @@ const speakingPart = player.speakingPart
           </select>
         </label>
         <label class="check"><input v-model="ui.background" type="checkbox"> バックグラウンド再生（ロック画面から操作）</label>
-        <p v-if="!langVoices.length" class="warn small-note">
-          この端末には{{ LANGS.find(l => l.value === settings.lang)?.label }}の声が入っていません。OS の設定で音声を追加してください。
+        <p v-if="!cast.narrator" class="warn small-note">
+          この端末には日本語の声が入っていません。OS の設定で日本語の音声を追加してください。
         </p>
       </div>
 
@@ -532,6 +501,10 @@ button, select, input, textarea { font: inherit; color: inherit; }
 pre.info, pre.error { font-family: inherit; font-size: .88rem; margin: 10px 0 0; }
 .missing { color: var(--red); }
 .small-note { font-size: .82rem; margin: 0; }
+.cast small { color: var(--muted); font-weight: normal; }
+.cast ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: .85rem; max-height: 9em; overflow-y: auto; }
+.cast li { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px dashed var(--line); }
+.cast li b { font-weight: 500; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: var(--shadow); margin-bottom: 16px; }
 .hint { margin: 0 0 10px; color: var(--muted); font-size: .9rem; }
 .input textarea { width: 100%; border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: var(--bg); font-family: ui-monospace, monospace; font-size: .85rem; resize: vertical; }

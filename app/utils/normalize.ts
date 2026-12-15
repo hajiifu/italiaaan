@@ -141,8 +141,9 @@ export function missingPages(ranges: PageRange[]): string[] {
 
 /**
  * 長いセリフは Chrome などで途中で切れることがあるので、文の切れ目で分けて読む。
+ * 日本語は 1 文字あたりの読み上げ時間が長いので、1 回あたり 80 文字程度に抑える。
  */
-export function splitForSpeech(text: string, max = 180): string[] {
+export function splitForSpeech(text: string, max = 80): string[] {
   const sentences = (text.match(/[^.!?。！？…]+(?:[.!?。！？…]+["'”’」』)]*|$)/g) ?? [text])
     .map(s => s.trim())
     .filter(Boolean)
@@ -159,14 +160,14 @@ export function splitForSpeech(text: string, max = 180): string[] {
         pieces.push(buf)
         buf = ''
       }
-      buf += (buf ? ' ' : '') + part
+      buf += part
     }
     if (buf) pieces.push(buf)
   }
   // 短い断片は前とつなげる（細切れだと間が不自然になる）
   return pieces.reduce<string[]>((acc, s) => {
     const last = acc[acc.length - 1]
-    if (last !== undefined && (last + s).length <= max && (last.length < 40 || s.length < 12)) acc[acc.length - 1] = `${last} ${s}`
+    if (last !== undefined && (last + s).length <= max && (last.length < 40 || s.length < 12)) acc[acc.length - 1] = last + s
     else acc.push(s)
     return acc
   }, [])

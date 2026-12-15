@@ -16,27 +16,22 @@ export interface PlayLine extends Block {
 export interface PlayerSettings {
   rate: number
   pauseMs: number
-  repeat: number
   range: PlayRange
   loop: boolean
-  /** 台本の言語 */
-  lang: string
-  /** セリフの声 */
-  voiceURI: string
-  /** ト書きと話者名を読む声（固定） */
-  narratorVoiceURI: string
   /** セリフの前に話者名を読む */
   readSpeaker: boolean
 }
 
-export const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
+/** 台本は常に日本語で読む */
+export const LANG = 'ja-JP'
+
+export const RATES = [0.5, 0.75, 0.85, 1, 1.25, 1.5, 2] as const
 
 /** 一番近い選択肢に丸める（以前のスライダーで保存された値など） */
 export function snapRate(r: number) {
   return RATES.reduce((a, b) => (Math.abs(b - r) < Math.abs(a - r) ? b : a))
 }
 
-type Role = 'dialogue' | 'narrator'
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
@@ -58,20 +53,36 @@ export const voicesForLang = (voices: SpeechSynthesisVoice[], lang: string) => {
   return voices.filter(v => v.lang.toLowerCase().replace('_', '-').startsWith(base))
 }
 
-/** 言語に合う声のうち、なるべく品質の良さそうなものを選ぶ */
-export function pickVoice(voices: SpeechSynthesisVoice[], lang: string, preferredURI?: string, avoid?: SpeechSynthesisVoice) {
-  let cands = voicesForLang(voices, lang)
-  if (preferredURI) {
-    const hit = cands.find(v => v.voiceURI === preferredURI)
-    if (hit) return hit
-  }
-  // 別の声があるならそちらを選ぶ（ト書きをセリフと聞き分けられるように）
-  if (avoid && cands.length > 1) cands = cands.filter(v => v.voiceURI !== avoid.voiceURI)
+/** 品質の良さそうな順に並べる */
+export function rankVoices(voices: SpeechSynthesisVoice[]) {
   const score = (v: SpeechSynthesisVoice) =>
     (/premium|enhanced|natural|neural/i.test(v.name) ? 4 : 0)
     + (/google/i.test(v.name) ? 2 : 0)
-    + (v.lang.toLowerCase().replace('_', '-') === lang.toLowerCase() ? 1 : 0)
-  return [...cands].sort((a, b) => score(b) - score(a))[0]
+    + (v.localService ? 1 : 0)
+  return [...voices].sort((a, b) => score(b) - score(a))
+}
+
+export interface Cast {
+  /** ト書き・話者名を読む声（固定） */
+  narrator?: SpeechSynthesisVoice
+  /** 登場人物ごとの声 */
+  bySpeaker: Map<string, SpeechSynthesisVoice | undefined>
+  /** 登場人物に別々の声を割り振れたか（足りなければ全員同じ声） */
+  distributed: boolean
+}
+
+/**
+ * 声の割り振り。一番良い声をト書きに固定し、残りの声が登場人物の数以上あれば
+ * 1人1声で割り振る。足りなければ登場人物は全員同じ声（できればト書きとは別の声）にする。
+ */
+export function castVoices(voices: SpeechSynthesisVoice[], speakers: string[]): Cast {
+  const ranked = rankVoices(voicesForLang(voices, LANG))
+  const narrator = ranked[0]
+  const rest = ranked.slice(1)
+  const distributed = speakers.length > 0 && rest.length >= speakers.length
+  const common = rest[0] ?? narrator
+  const bySpeaker = new Map(speakers.map((sp, i) => [sp, distributed ? rest[i] : common]))
+  return { narrator, bySpeaker, distributed }
 }
 
 export function useSpeechPlayer(opts: {
@@ -92,21 +103,17 @@ export function useSpeechPlayer(opts: {
 
   const current = computed(() => lines.value[index.value])
 
-  function voiceFor(role: Role) {
-    const s = settings.value
-    const dialogueVoice = pickVoice(voices.value, s.lang, s.voiceURI)
-    if (role === 'dialogue') return dialogueVoice
-    return pickVoice(voices.value, s.lang, s.narratorVoiceURI, dialogueVoice)
-  }
+  /** 登場人物（初登場順） */
+  const speakers = computed(() => [...new Set(lines.value.flatMap(l => (l.kind === 'dialogue' && l.speaker ? [l.speaker] : [])))])
+  const cast = computed(() => castVoices(voices.value, speakers.value))
 
-  function speakOne(text: string, role: Role, id: number): Promise<void> {
+  function speakOne(text: string, voice: SpeechSynthesisVoice | undefined, id: number): Promise<void> {
     return new Promise((resolve) => {
       if (id !== runId) return resolve()
       const u = new SpeechSynthesisUtterance(text)
-      u.lang = settings.value.lang
+      u.lang = LANG
       u.rate = settings.value.rate
       try {
-        const voice = voiceFor(role)
         if (voice) u.voice = voice
       }
       catch {
@@ -128,10 +135,10 @@ export function useSpeechPlayer(opts: {
     })
   }
 
-  async function speak(text: string, role: Role, id: number) {
+  async function speak(text: string, voice: SpeechSynthesisVoice | undefined, id: number) {
     for (const piece of splitForSpeech(text)) {
       if (id !== runId) return
-      await speakOne(piece, role, id)
+      await speakOne(piece, voice, id)
     }
   }
 
@@ -162,17 +169,15 @@ export function useSpeechPlayer(opts: {
       if (line.kind === 'dialogue') {
         if (line.speaker && settings.value.readSpeaker && line.speaker !== lastSpeaker) {
           speakingPart.value = 'speaker'
-          await speakOne(line.speaker, 'narrator', id)
+          await speakOne(line.speaker, cast.value.narrator, id)
           if (id !== runId) return
           await sleep(200)
         }
         lastSpeaker = line.speaker
       }
-      for (let r = 0; r < settings.value.repeat && id === runId; r++) {
-        if (r > 0) await sleep(settings.value.pauseMs)
-        speakingPart.value = 'content'
-        await speak(line.content, line.kind === 'stageDirection' ? 'narrator' : 'dialogue', id)
-      }
+      speakingPart.value = 'content'
+      const voice = line.kind === 'dialogue' && line.speaker ? cast.value.bySpeaker.get(line.speaker) : cast.value.narrator
+      await speak(line.content, voice, id)
       speakingPart.value = null
       if (id !== runId) return
 
@@ -240,6 +245,8 @@ export function useSpeechPlayer(opts: {
     index,
     current,
     speakingPart,
+    cast,
+    speakers,
     play,
     stop,
     next: () => step(1),

@@ -1,0 +1,5 @@
+[
+  { "scene": "第一場", "kind": "dialogue", "speaker": "ジュリア", "content": "おじいさまですか？お名前は？" },
+  { "scene": "第二場", "kind": "stageDirection", "content": "広場。夕方。" },
+  { "scene": "第二場", "kind": "dialogue", "speaker": "マルコ", "content": "ここだ。やっと見つけた。" }
+]
